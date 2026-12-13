@@ -6,6 +6,7 @@ const A2M = {
   pumpTimeoutMs: 3000,
   converters: [],
   afterJob: [],
+  frameHooks: [],
   beforeDirect: [],
 };
 
@@ -21,10 +22,37 @@ function pumpAt(address) {
   if (A2M.pump) A2M.pump.detach();
   A2M.pump = Interceptor.attach(ptr(address), {
     onEnter() {
+      runFrameHooks();
       drainQueue();
     },
   });
   return ptr(address);
+}
+
+function runFrameHooks() {
+  const hooks = A2M.frameHooks.splice(0);
+  for (const h of hooks) {
+    let keep = false;
+    try { keep = h(); } catch (e) {}
+    if (keep) A2M.frameHooks.push(h);
+  }
+}
+
+function waitFrames(n) {
+  if (!A2M.pump) return Promise.reject(new Error("waitFrames needs a pump"));
+  let left = Math.max(1, n | 0);
+  return new Promise((resolve) => {
+    A2M.frameHooks.push(() => {
+      left--;
+      if (left > 0) return true;
+      resolve();
+      return false;
+    });
+  });
+}
+
+function onFrame(fn) {
+  A2M.frameHooks.push(fn);
 }
 
 function drainQueue() {
@@ -32,18 +60,42 @@ function drainQueue() {
   for (const job of jobs) runJob(job);
 }
 
-function runJob(job) {
-  let out;
-  try {
-    out = { ok: true, value: toPlain(job.fn(), job.depth || 6) };
-  } catch (e) {
-    out = { ok: false, error: errorText(e) };
-  }
+function finishJob(job, out) {
   for (const hook of A2M.afterJob) {
     try { hook(); } catch (e) {}
   }
   clearTimeout(job.timer);
   job.resolve(out);
+}
+
+function runJob(job) {
+  let value;
+  try {
+    value = job.fn();
+  } catch (e) {
+    finishJob(job, { ok: false, error: errorText(e) });
+    return;
+  }
+  if (value && typeof value.then === "function") {
+    clearTimeout(job.timer);
+    job.timer = null;
+    value.then(
+      (v) => {
+        let out;
+        try { out = { ok: true, value: toPlain(v, job.depth || 6) }; } catch (e) { out = { ok: false, error: errorText(e) }; }
+        finishJob(job, out);
+      },
+      (e) => finishJob(job, { ok: false, error: errorText(e) })
+    );
+    return;
+  }
+  let out;
+  try {
+    out = { ok: true, value: toPlain(value, job.depth || 6) };
+  } catch (e) {
+    out = { ok: false, error: errorText(e) };
+  }
+  finishJob(job, out);
 }
 
 function errorText(e) {
@@ -114,6 +166,7 @@ function runtimes() {
   if (Module.findGlobalExportByName("mono_get_root_domain")) found.push("mono");
   if (Module.findGlobalExportByName("il2cpp_domain_get")) found.push("il2cpp");
   if (Module.findGlobalExportByName("CreateInterface")) found.push("source-engine");
+  if (Module.findGlobalExportByName("PyRun_SimpleString")) found.push("python");
   if (Process.findModuleByName("libjvm.so") || Process.findModuleByName("jvm.dll")) found.push("jvm");
   if (Module.findGlobalExportByName("lua_pcall") || Module.findGlobalExportByName("luaL_loadstring")) found.push("lua");
   found.push("native");
@@ -147,6 +200,13 @@ rpc.exports = {
       return Promise.resolve({ ok: false, error: errorText(e) });
     }
     return schedule(() => fn(args || {}));
+  },
+  memscan(op, args) {
+    try {
+      return { ok: true, value: toPlain(N.scanOp(op, args), 4) };
+    } catch (e) {
+      return { ok: false, error: errorText(e) };
+    }
   },
   catalog(kind, opts) {
     if (kind === "mono") return schedule(() => M.catalog(opts || {}), 50);

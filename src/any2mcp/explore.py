@@ -19,6 +19,9 @@ N (native): N.sym(name, module?), N.rel(module, offset), N.read(addr|symbol, typ
 M (mono/unity): M.cls("Ns.Class"), M.get(target, "fieldOrProperty"), M.set(target, name, value), M.call(target, "Method", ...args), M.new("Ns.Class", ...ctorArgs),
   M.list(arrayOrList), M.find(items, "ClassName"), M.first(items, "ClassName"), M.is(obj, "ClassName"), M.dump(obj, depth), M.str(obj).
   target = class name string, M.cls(...) or an object. structs come back as objects; set a struct with a plain {X:1,Y:2}.
+With a pump set, a snippet or tool can return a Promise: waitFrames(n) resolves after n game frames, onFrame(fn) runs fn every frame while it returns true.
+P (python: Ren'Py, pygame, any app with CPython inside): P.run(pythonCode, args) runs python in the program's __main__ with the GIL held and returns the result as JSON.
+  For python programs, save tools with lang="python": the body is python, `args` is a dict, use return or a bare expression.
 A snippet can be an expression or a function body with return. Tool bodies get their input in `args`.
 Games are not thread safe: before calling game code, set a pump on a per-frame method so calls run on the game thread."""
 
@@ -160,9 +163,41 @@ async def members(class_name: str) -> dict:
 
 
 @mcp.tool()
+async def scan(value: float, type: str = "int", module: str | None = None) -> dict:
+    """Find where a value you can see in the program lives in memory, like a cheat engine first scan.
+    type: int, uint, float, double, s64, u8, s16... module limits the scan to one module's data (stable addresses).
+    Then change the value in the program and narrow it down with scan_next."""
+    return unwrap(await blocking(session().memscan, "scan", {"value": value, "type": type, "module": module}))
+
+
+@mcp.tool()
+async def scan_next(value: float | None = None, test: str | None = None) -> dict:
+    """Narrow the last scan: give the new value, or test = changed, unchanged, increased, decreased.
+    Results in a module (stable: true) keep their offset across restarts, use N.rel(module, offset) in tools.
+    Heap results move between runs: find the struct around them and a pointer to it before saving a tool."""
+    t: Any = value if value is not None else test
+    if t is None:
+        raise ToolError("give value or test")
+    return unwrap(await blocking(session().memscan, "next", {"test": t}))
+
+
+@mcp.tool()
+async def scan_results(limit: int = 50) -> dict:
+    """Current scan candidates with their live values and where they live."""
+    return unwrap(await blocking(session().memscan, "results", {"limit": limit}))
+
+
+@mcp.tool()
 async def run_js(code: str, args: dict | None = None) -> str:
     """Run a JavaScript snippet inside the target and return its value as JSON. Uses the pump when one is set."""
     return json.dumps(unwrap(await blocking(session().eval_js, code, args or {})), ensure_ascii=False, indent=1)
+
+
+@mcp.tool()
+async def run_py(code: str, args: dict | None = None) -> str:
+    """Run python inside a program that embeds CPython (Ren'Py, pygame games, python apps). Expression or body with return.
+    Globals persist in __main__, so imports and helper functions stay around between calls."""
+    return json.dumps(unwrap(await blocking(session().eval_js, "P.run(args.code, args.args)", {"code": code, "args": args or {}})), ensure_ascii=False, indent=1)
 
 
 @mcp.tool()
@@ -199,13 +234,17 @@ async def save_tool(
     readonly: bool = False,
     example: dict | None = None,
     test: bool = True,
+    lang: str = "js",
 ) -> dict:
     """Save a tool into the generated server. js is the body, with the call input in `args`.
     params is a JSON schema properties object, like {"x": {"type": "number"}}.
     readonly marks tools that only read state; verify calls those with example.
-    When test is true and example is given, the tool runs once right away and its result comes back."""
+    When test is true and example is given, the tool runs once right away and its result comes back.
+    lang="python" makes js a python body instead (for programs with CPython inside)."""
     w = ws()
     tool = {"name": name, "description": description, "params": params or {}, "required": required or [], "readonly": readonly, "js": js}
+    if lang == "python":
+        tool["lang"] = "python"
     if example is not None:
         tool["example"] = example
     w.upsert_tool(tool)

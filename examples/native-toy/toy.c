@@ -35,6 +35,7 @@ const char *player_name(void) {
 void tick(void) {
     frame++;
     player.x += 0.5f;
+    if (frame % 40 == 0) player.coins++;
 }
 
 int main(void) {

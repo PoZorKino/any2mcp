@@ -153,5 +153,105 @@ const N = (() => {
     return out;
   }
 
-  return { sym, rel, fn, call, read, write, struct, writeStruct, chain, addr, catalog, types: Object.keys(readers) };
+  const SIZES = { u8: 1, s8: 1, bool: 1, u16: 2, s16: 2, int: 4, s32: 4, uint: 4, u32: 4, float: 4, s64: 8, u64: 8, double: 8 };
+  const scanState = { type: null, cands: [], last: [] };
+  const MAX_CANDS = 2000000;
+
+  function pattern(value, type) {
+    const size = SIZES[type];
+    if (!size) throw new Error("scan types: " + Object.keys(SIZES).join(" "));
+    const buf = Memory.alloc(8);
+    writers[type](buf, value);
+    return Array.from(new Uint8Array(buf.readByteArray(size))).map((b) => ("0" + b.toString(16)).slice(-2)).join(" ");
+  }
+
+  function scanRanges(opts) {
+    const ranges = Process.enumerateRanges({ protection: "rw-", coalesce: true });
+    if (!opts.module) return ranges;
+    const m = Process.getModuleByName(opts.module);
+    const end = m.base.add(m.size);
+    return ranges.filter((r) => r.base.compare(end) < 0 && r.base.add(r.size).compare(m.base) > 0);
+  }
+
+  function cloaked(a) {
+    try { return typeof Cloak !== "undefined" && Cloak.hasRangeContaining(a); } catch (e) { return false; }
+  }
+
+  function near(a, b, type) {
+    if (type === "float" || type === "double") return Math.abs(a - b) <= Math.max(1e-3, Math.abs(b) * 1e-5);
+    return a === b;
+  }
+
+  function scan(value, type, opts) {
+    opts = opts || {};
+    type = type || "int";
+    const pat = pattern(value, type);
+    const cands = [];
+    let truncated = false;
+    for (const r of scanRanges(opts)) {
+      if (r.size > 1024 * 1024 * 1024) continue;
+      let hits;
+      try { hits = Memory.scanSync(r.base, r.size, pat); } catch (e) { continue; }
+      for (const h of hits) {
+        if (cloaked(h.address)) continue;
+        if (cands.length >= MAX_CANDS) { truncated = true; break; }
+        cands.push(h.address);
+      }
+      if (truncated) break;
+    }
+    scanState.type = type;
+    scanState.cands = cands;
+    scanState.last = cands.map(() => value);
+    return { found: cands.length, truncated, type, sample: results(10) };
+  }
+
+  function next(test) {
+    if (!scanState.type) throw new Error("run scan first");
+    const type = scanState.type;
+    const keep = [];
+    const keepLast = [];
+    for (let i = 0; i < scanState.cands.length; i++) {
+      const a = scanState.cands[i];
+      let v;
+      try { v = readers[type](a); } catch (e) { continue; }
+      const old = scanState.last[i];
+      let ok;
+      if (typeof test === "number") ok = near(v, test, type);
+      else if (test === "changed") ok = v !== old;
+      else if (test === "unchanged") ok = v === old;
+      else if (test === "increased") ok = v > old;
+      else if (test === "decreased") ok = v < old;
+      else throw new Error("next takes a number or changed, unchanged, increased, decreased");
+      if (ok) { keep.push(a); keepLast.push(v); }
+    }
+    scanState.cands = keep;
+    scanState.last = keepLast;
+    return { left: keep.length, sample: results(10) };
+  }
+
+  function describe(a) {
+    const m = Process.findModuleByAddress(a);
+    if (m) return { address: a.toString(), module: m.name, offset: "0x" + a.sub(m.base).toString(16), stable: true };
+    const r = Process.findRangeByAddress(a);
+    return { address: a.toString(), module: null, region: r && r.file ? r.file.path : "heap/anonymous", stable: false };
+  }
+
+  function results(limit) {
+    const type = scanState.type;
+    return scanState.cands.slice(0, limit || 50).map((a) => {
+      const d = describe(a);
+      try { d.value = readers[type](a); } catch (e) { d.value = null; }
+      return d;
+    });
+  }
+
+  function scanOp(op, args) {
+    args = args || {};
+    if (op === "scan") return scan(args.value, args.type, args);
+    if (op === "next") return next(args.test);
+    if (op === "results") return { left: scanState.cands.length, type: scanState.type, results: results(args.limit) };
+    throw new Error("scan ops: scan, next, results");
+  }
+
+  return { sym, rel, fn, call, read, write, struct, writeStruct, chain, addr, catalog, scan, next, results, describe, scanOp, types: Object.keys(readers) };
 })();

@@ -52,6 +52,23 @@ Return small plain objects. `M.dump(obj, 0)` is a good start for state tools, th
 - No symbols: find values with `run_js` and frida's `Memory.scanSync`, then use `N.rel("module", offset)` so the address survives restarts.
 - Pump: the game's per-frame function if it has a symbol. Otherwise the present call works for most games: `glXSwapBuffers`, `SDL_GL_SwapWindow`, `vkQueuePresentKHR` (kind=native, symbol=...).
 
+### native without symbols
+
+- `scan(value, type, module=...)` the number the user sees (health, coins, ammo), let it change in the game, then `scan_next(test="increased")` or `scan_next(value=new)` until 1 to 5 are left.
+- Results with `stable: true` live in a module: use `N.rel(module, offset)` in tools, it survives restarts.
+- Heap results (`stable: false`) move every run. Look at the memory around it for the rest of the struct (`N.read` nearby offsets), then scan for a pointer to the struct start from a module before saving a tool.
+- Floats: scan the value you see, then narrow with changed/unchanged/increased/decreased.
+
+### python (Ren'Py, pygame, python apps)
+
+- `run_py(code)` runs inside the program's `__main__` with the GIL held. Start with `[k for k in globals() if not k.startswith('__')]`, then `vars(obj)`.
+- Save tools with `lang="python"`: the body is python, input is the `args` dict, `return` the result.
+- Ren'Py: game state lives in `renpy.store` (variables the script set), current label in `renpy.game.context().current`.
+
+### frame-timed tools
+
+With a pump set, a tool can return a Promise. `waitFrames(n)` resolves after n frames, `onFrame(fn)` runs fn each frame while it returns true. Use it for tools that hold an input for a while, or that freeze the game between agent moves (set the engine's time scale to 0, play n frames, freeze again).
+
 ### not built yet
 
 il2cpp, Source engine, Unreal and JVM are detected by `info()` but have no helpers yet. You can still go native with `N`, or write frida JS by hand in `run_js`. Tell the user which runtime it is and that helpers for it are planned.

@@ -47,7 +47,9 @@ then ask: *"use any2mcp to make an mcp server for ./MyGame, spawn it from its fo
 | target | status |
 | --- | --- |
 | native binaries (exports, symbols, raw offsets) | works |
+| native without symbols (memory scan, like cheat engine) | works |
 | mono: Unity mono builds, XNA / FNA / MonoGame, MonoKickstart games | works |
+| python: Ren'Py, pygame, anything with CPython inside | works |
 | il2cpp Unity | detected, helpers planned |
 | Source engine, Unreal, JVM, Lua | detected, helpers planned |
 
@@ -55,14 +57,26 @@ game code runs on the game's own thread: you pick a per-frame method as the "pum
 
 ## try it without a game
 
-two toy targets are in `examples/`:
+toy targets are in `examples/`:
 
 ```bash
 examples/native-toy/build.sh
 uv run any2mcp explore
 ```
 
-`native-toy` is a C loop with a player struct. `mono-toy` is a C# game loop, build it with `dotnet build -c Release -o out` and run it on any mono runtime.
+`native-toy` is a C loop with a player struct (build it with `-s` to try the scanner). `mono-toy` is a C# game loop, build it with `dotnet build -c Release -o out` and run it on any mono runtime. `python-toy` is a python game loop, spawn it with `python3 toy.py`.
+
+## no symbols? scan for it
+
+stripped binary, no exports? do what you'd do with cheat engine: look at a number on screen, scan for it, let it change, scan again.
+
+```
+scan(value=3, type="int", module="game")   -> 41 candidates
+scan_next(test="increased")                -> 1 left: game+0x4044, stable: true
+save_tool("get_coins", js='return N.read(N.rel("game", 0x4044), "int")')
+```
+
+values inside the module keep their offset across restarts. heap values don't, the skill tells the agent to find the struct and a pointer to it first.
 
 ## the runtime helpers
 
@@ -79,6 +93,16 @@ return M.dump(p, 0)
 N.call("damage", "void", ["int"], [args.amount])
 return N.struct("player", {hp: ["int", 0], x: ["float", 8], y: ["float", 12]})
 ```
+
+python programs get tools written in python, running inside the program with the GIL held:
+
+```python
+p = game.player
+p.inventory.append(args["item"])
+return {"hp": p.hp, "inventory": p.inventory}
+```
+
+with a pump set, tools can also wait for game frames (`waitFrames(n)`, `onFrame(fn)`), so you can build "hold right for 20 frames, then report" style tools.
 
 ## rules
 

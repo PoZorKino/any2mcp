@@ -130,6 +130,9 @@ class Session:
     def eval_js(self, src: str, args: dict | None = None):
         return self._rpc(lambda: self.script.exports_sync.eval_js(src, args or {}))
 
+    def memscan(self, op: str, args: dict):
+        return self._rpc(lambda: self.script.exports_sync.memscan(op, args))
+
     def catalog(self, kind: str, opts: dict):
         return self._rpc(lambda: self.script.exports_sync.catalog(kind, opts))
 

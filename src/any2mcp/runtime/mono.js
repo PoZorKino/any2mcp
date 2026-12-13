@@ -377,12 +377,14 @@ const M = (() => {
         const size = api.mono_class_value_size(k, NULL);
         if (v === null || v === undefined) {
           at.writeByteArray(new ArrayBuffer(size));
+        } else if (v.$box instanceof MObj && Object.keys(v).length === 0) {
+          at.writeByteArray(api.mono_object_unbox(v.$box.ptr).readByteArray(size));
         } else if (v instanceof MObj) {
           at.writeByteArray(api.mono_object_unbox(v.ptr).readByteArray(size));
+        } else if (className(k).indexOf("System.Nullable") === 0) {
+          writeNullable(k, at, v);
         } else if (v && typeof v === "object") {
-          const boxed = new MObj(api.mono_value_box(domain, k, at));
-          for (const key of Object.keys(v)) set(boxed, key, v[key]);
-          at.writeByteArray(api.mono_object_unbox(boxed.ptr).readByteArray(size));
+          writeStructFields(k, at, v);
         } else {
           throw new Error("need an object or MObj for struct " + className(k));
         }
@@ -408,6 +410,29 @@ const M = (() => {
       case T.I: case T.U: case T.PTR: at.writePointer(ptr(v)); return;
       default: at.writePointer(toRef(v));
     }
+  }
+
+  function writeStructFields(k, at, v) {
+    const header = 2 * Process.pointerSize;
+    for (const key of Object.keys(v)) {
+      const f = findField(k, key);
+      if (!f) throw new Error("no field " + key + " on " + className(k));
+      if (api.mono_field_get_flags(f) & 0x10) continue;
+      writeTyped(api.mono_field_get_type(f), at.add(api.mono_field_get_offset(f) - header), v[key]);
+    }
+  }
+
+  function writeNullable(k, at, v) {
+    let hasField = null;
+    let valueField = null;
+    for (const f of iterate(api.mono_class_get_fields, k)) {
+      if (api.mono_field_get_flags(f) & 0x10) continue;
+      if (api.mono_type_get_type(api.mono_field_get_type(f)) === T.BOOLEAN && !hasField) hasField = f;
+      else valueField = f;
+    }
+    const header = 2 * Process.pointerSize;
+    writeTyped(api.mono_field_get_type(valueField), at.add(api.mono_field_get_offset(valueField) - header), v);
+    writeTyped(api.mono_field_get_type(hasField), at.add(api.mono_field_get_offset(hasField) - header), true);
   }
 
   function toRef(v) {
