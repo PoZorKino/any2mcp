@@ -229,7 +229,7 @@ the suite drives `any2mcp explore` over stdio like a real agent: native with sym
 
 - python builds from uv / python-build-standalone die when frida spawns them. system pythons and games that embed python work.
 - hooks fire for calls the program makes itself, not for calls a tool makes from inside the pump.
-- vim needs a build that exports its own functions (arch does, debian/ubuntu don't). on those, vim's embedded python works instead: `run_code("python", "import vim; vim.eval('g:game')")`.
+- vim needs a build that exports its own functions (arch does, debian/ubuntu don't). on those, vim's embedded python works instead: `run_code("python", "import vim; vim.eval('g:game')")`. builds with `+python3/dyn` load python on first use, so spawn vim with `-c "py3 1"`.
 - windows and macos aren't tested yet. frida supports both, the runtime should mostly work.
 
 ## rules

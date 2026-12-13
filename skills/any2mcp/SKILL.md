@@ -109,7 +109,7 @@ With a pump set, a tool can return a Promise. `waitFrames(n)` resolves after n f
 - Pumps: tcl, perl, guile, zsh, vim, neovim want `pump(kind="idle")`. bash wants `pump(kind="bash")`. node needs no pump, it goes through node's inspector on the main thread.
 - node: spawn it with `--inspect-port=0` so the inspector doesn't fight over port 9229. Electron apps work the same way when their inspect fuse is on.
 - shells return `{output, status}` and keep variable changes. vim returns values for expressions and the command output for commands.
-- vim: if `info()` doesn't list `vim` but lists `python`, the build doesn't export its functions; use `run_code("python", "import vim; return vim.eval('...')")` with `pump(kind="idle")`.
+- vim: if `info()` doesn't list `vim` but lists `python`, the build doesn't export its functions; use `run_code("python", "import vim; return vim.eval('...')")` with `pump(kind="idle")`. With `+python3/dyn` builds, spawn vim with `-c "py3 1"` so python is loaded.
 - neovim is lua: `run_code("lua", ...)`, vimscript through `vim.api.nvim_exec2(code, {output = true})`.
 
 ### not built yet
