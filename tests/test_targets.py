@@ -265,19 +265,24 @@ async def test_script_runtime(name, explore_home):
     exe = shutil.which(argv[0])
     if not exe:
         pytest.skip(f"{argv[0]} not installed")
+    skip = None
     async with explore(explore_home) as ex:
         info = await ex.call("target", name="s_" + name, spawn=[exe, *argv[1:]], cwd=str(SCRIPT), startup_wait=1)
         detected = info["info"]["runtimes"]
-        if name == "neovim":
-            if "lua" not in detected:
-                pytest.skip("this nvim does not export the lua api")
-        elif name not in detected:
-            pytest.skip(f"this {argv[0]} does not export what any2mcp needs")
-        await ex.call("pump", kind=pump)
-        assert await ex.call("run_code", lang=lang, code=probe) == want
-        await ex.call("save_tool", name="probe", description="probe", readonly=True, example={}, lang=lang, js=probe)
-        report = await ex.call("verify")
-        assert report["ok"], report
+        if name not in detected and not (name == "neovim" and "lua" in detected):
+            skip = f"this {argv[0]} build does not export what any2mcp needs (detected: {detected})"
+        else:
+            await run_script_case(ex, lang, pump, probe, want)
+    if skip:
+        pytest.skip(skip)
+
+
+async def run_script_case(ex, lang, pump, probe, want):
+    await ex.call("pump", kind=pump)
+    assert await ex.call("run_code", lang=lang, code=probe) == want
+    await ex.call("save_tool", name="probe", description="probe", readonly=True, example={}, lang=lang, js=probe)
+    report = await ex.call("verify")
+    assert report["ok"], report
 
 
 @pytest.mark.anyio
