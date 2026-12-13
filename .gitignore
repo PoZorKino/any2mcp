@@ -7,3 +7,5 @@ examples/native-toy/toy
 examples/mono-toy/bin/
 examples/mono-toy/obj/
 examples/mono-toy/out/
+examples/native-toy/heaptoy
+examples/gl-toy/gltoy

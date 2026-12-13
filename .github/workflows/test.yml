@@ -1,0 +1,20 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: mono runtime, sdl2, xvfb
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mono-runtime libsdl2-dev libgl-dev xvfb xauth libgl1-mesa-dri
+      - name: build mono toy
+        run: dotnet build examples/mono-toy -c Release -o examples/mono-toy/out
+      - run: uv sync
+      - run: xvfb-run -a -s "-screen 0 1024x768x24" uv run pytest tests -v

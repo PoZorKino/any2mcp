@@ -50,7 +50,7 @@ Return small plain objects. `M.dump(obj, 0)` is a good start for state tools, th
 - `catalog(kind="native", query=...)` lists exports and symbols of the main module, `module=` for others.
 - `N.read("symbol", "int", offset)`, `N.struct(addr, {hp: ["int", 0], x: ["float", 8]})`, `N.call("fn", "int", ["int"], [5])`.
 - No symbols: find values with `run_js` and frida's `Memory.scanSync`, then use `N.rel("module", offset)` so the address survives restarts.
-- Pump: the game's per-frame function if it has a symbol. Otherwise the present call works for most games: `glXSwapBuffers`, `SDL_GL_SwapWindow`, `vkQueuePresentKHR` (kind=native, symbol=...).
+- Pump: the game's per-frame function if it has a symbol, otherwise `pump(kind="auto")`, which picks the present/swap call the game uses.
 
 ### native without symbols
 
@@ -64,6 +64,18 @@ Return small plain objects. `M.dump(obj, 0)` is a good start for state tools, th
 - `run_py(code)` runs inside the program's `__main__` with the GIL held. Start with `[k for k in globals() if not k.startswith('__')]`, then `vars(obj)`.
 - Save tools with `lang="python"`: the body is python, input is the `args` dict, `return` the result.
 - Ren'Py: game state lives in `renpy.store` (variables the script set), current label in `renpy.game.context().current`.
+
+### eyes and hands (OpenGL / SDL games)
+
+When reading internals is too much work, or as a complement: `pump(kind="auto")`, then `screenshot()` to see the frame and `press(keys, frames)` to play. `add_standard_tools()` saves both into the generated server. Screenshots need the pump on the render thread, so use auto, not a game logic method. Key input works for games that read SDL keyboard state or SDL key events.
+
+### heap values
+
+`scan_pointers(address)` on a `stable: false` result gives chains from a module offset, each checked live. Prefer the chain whose last offsets look like struct fields (small, like `0x8`, `0x1c`). After saving the tool, `target(...)` again to restart and confirm it still reads the right value, `verify` does the same on a fresh process.
+
+### events
+
+Agents can't watch the screen. If something matters between calls (deaths, damage, level changes, dialogue), add `setup` code with `M.hook` / `N.hook` that calls `emit(type, data)`. The server gets a `get_events(since)` tool. Hooks only fire for calls the program makes itself.
 
 ### frame-timed tools
 

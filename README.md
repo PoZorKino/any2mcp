@@ -50,6 +50,8 @@ then ask: *"use any2mcp to make an mcp server for ./MyGame, spawn it from its fo
 | native without symbols (memory scan, like cheat engine) | works |
 | mono: Unity mono builds, XNA / FNA / MonoGame, MonoKickstart games | works |
 | python: Ren'Py, pygame, anything with CPython inside | works |
+| OpenGL + SDL games: screenshots and keyboard input, no reversing | works |
+| Vulkan / DirectX screenshots | not yet |
 | il2cpp Unity | detected, helpers planned |
 | Source engine, Unreal, JVM, Lua | detected, helpers planned |
 
@@ -64,7 +66,7 @@ examples/native-toy/build.sh
 uv run any2mcp explore
 ```
 
-`native-toy` is a C loop with a player struct (build it with `-s` to try the scanner). `mono-toy` is a C# game loop, build it with `dotnet build -c Release -o out` and run it on any mono runtime. `python-toy` is a python game loop, spawn it with `python3 toy.py`.
+`native-toy` is a C loop with a player struct (build it with `-s` to try the scanner). `mono-toy` is a C# game loop, build it with `dotnet build -c Release -o out` and run it on any mono runtime. `python-toy` is a python game loop, spawn it with `python3 toy.py`. `gl-toy` is a tiny SDL2 + OpenGL game (arrows move, collect coins), build it with `gcc -o gltoy gltoy.c -lSDL2 -lGL`.
 
 ## no symbols? scan for it
 
@@ -77,6 +79,43 @@ save_tool("get_coins", js='return N.read(N.rel("game", 0x4044), "int")')
 ```
 
 values inside the module keep their offset across restarts. heap values don't, the skill tells the agent to find the struct and a pointer to it first.
+
+## see and play without knowing the internals
+
+some games you don't want to reverse at all. for OpenGL + SDL games any2mcp can still give the agent eyes and hands:
+
+```
+pump(kind="auto")                       -> runs on SDL_GL_SwapWindow, the render thread
+screenshot()                            -> png of the current frame, read with glReadPixels
+press(keys=["right", "up"], frames=20)  -> holds keys through SDL's keyboard state + key events
+add_standard_tools()                    -> puts screenshot + press_keys into the generated server
+```
+
+mix them with real state tools when you have them: look at the screen, read `get_player`, press keys.
+
+## heap values and pointer chains
+
+scan results on the heap move every run. `scan_pointers` walks back from one to a fixed spot in the game's module and checks every chain it finds live:
+
+```
+scan_pointers(address="0x55d884c979dc")
+-> N.chain(N.rel("heaptoy", 0x4050), [0x0, 0x8, 0x1c])   world -> player -> ammo
+```
+
+## hooks and events
+
+agents can't watch a game, so any2mcp lets a generated server remember what happened. `setup` code runs once inside the program and hooks functions or methods the program calls itself:
+
+```js
+M.hook("Game.Player", "Die", (self) => emit("death", {hp: M.get(self, "Health")}))
+N.hook("play_sound", function (args) { emit("sound", {id: args[0].toInt32()}) })
+```
+
+the server then has a `get_events(since)` tool, so the agent can ask "what happened since my last move".
+
+## pump
+
+game code isn't thread safe, so tool calls queue up and run inside a function the game calls every frame. `pump(kind="auto")` picks the first present/swap call it finds (`SDL_GL_SwapWindow`, `glXSwapBuffers`, `eglSwapBuffers`, `vkQueuePresentKHR`...), which covers most rendered games. mono games can use their own per-frame method instead.
 
 ## the runtime helpers
 
@@ -103,6 +142,20 @@ return {"hp": p.hp, "inventory": p.inventory}
 ```
 
 with a pump set, tools can also wait for game frames (`waitFrames(n)`, `onFrame(fn)`), so you can build "hold right for 20 frames, then report" style tools.
+
+## tests
+
+```bash
+uv run pytest tests -v
+```
+
+the suite drives `any2mcp explore` over stdio like a real agent: native with symbols, stripped binary with scan + pointer chain, hooks and events, python, mono, and an SDL/OpenGL game played through screenshots and keys. the mono test needs `examples/mono-toy` built and `mono` installed, otherwise it skips. CI runs all of it on ubuntu.
+
+## known issues
+
+- python builds from uv / python-build-standalone die when frida spawns them. system pythons and games that embed python work.
+- hooks fire for calls the program makes itself, not for calls a tool makes from inside the pump.
+- windows and macos aren't tested yet. frida supports both, the runtime should mostly work.
 
 ## rules
 

@@ -6,7 +6,7 @@ from pathlib import Path
 
 RUNTIME = Path(__file__).resolve().parent / "runtime"
 TEMPLATE = Path(__file__).resolve().parent / "server_template.py"
-RUNTIME_FILES = ["core.js", "native.js", "mono.js", "python.js"]
+RUNTIME_FILES = ["core.js", "native.js", "mono.js", "python.js", "gfx.js"]
 NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 
 
@@ -18,6 +18,8 @@ def agent_source(target: dict, tools: list[dict]) -> str:
     parts = [runtime_source()]
     if target.get("pump"):
         parts.append(f"pumpSpec({json.dumps(target['pump'])});")
+    if target.get("setup"):
+        parts.append(f"setupSpec({json.dumps(target['setup'])});")
     for t in tools:
         if t.get("lang") == "python":
             parts.append(f"tool({json.dumps(t['name'])}, (args) => P.run({json.dumps(t['js'])}, args));")

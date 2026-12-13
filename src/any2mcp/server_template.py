@@ -2,11 +2,14 @@
 # requires-python = ">=3.11"
 # dependencies = ["frida>=17,<18", "mcp>=2.3,<3"]
 # ///
+import base64
 import json
 import os
+import struct
 import sys
 import threading
 import time
+import zlib
 from pathlib import Path
 
 import frida
@@ -130,6 +133,9 @@ class Session:
     def eval_js(self, src: str, args: dict | None = None):
         return self._rpc(lambda: self.script.exports_sync.eval_js(src, args or {}))
 
+    def events(self, since: int = 0, limit: int = 100):
+        return self._rpc(lambda: self.script.exports_sync.events(since, limit))
+
     def memscan(self, op: str, args: dict):
         return self._rpc(lambda: self.script.exports_sync.memscan(op, args))
 
@@ -151,6 +157,26 @@ class Session:
             self.session = None
 
 
+def png(width: int, height: int, rgb: bytes) -> bytes:
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+
+    row = width * 3
+    raw = b"".join(b"\x00" + rgb[y * row:(y + 1) * row] for y in range(height))
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b"")
+
+
+def split_image(value):
+    if isinstance(value, dict) and isinstance(value.get("$image"), dict):
+        img = value["$image"]
+        data = png(img["width"], img["height"], base64.b64decode(img["rgb"]))
+        rest = {k: v for k, v in value.items() if k != "$image"}
+        rest["image"] = {"width": img["width"], "height": img["height"], "source": img.get("source")}
+        return data, rest
+    return None, value
+
+
 def input_schema(tool: dict) -> dict:
     return {
         "type": "object",
@@ -168,6 +194,14 @@ def main():
     target = json.loads((HERE / "target.json").read_text())
     tools = json.loads((HERE / "tools.json").read_text())
     agent = (HERE / "agent.js").read_text()
+    if target.get("setup") and not any(t["name"] == "get_events" for t in tools):
+        tools.append({
+            "name": "get_events",
+            "description": "things that happened in the program since the last check (hooks), newest last. pass the `last` you got back as since",
+            "params": {"since": {"type": "integer"}, "limit": {"type": "integer"}},
+            "readonly": True,
+            "builtin": True,
+        })
     by_name = {t["name"]: t for t in tools}
     session = Session(target, agent, HERE / "target.log")
 
@@ -187,13 +221,22 @@ def main():
     async def call_tool(ctx, params):
         if params.name not in by_name:
             raise ValueError(f"unknown tool {params.name}")
+        args = params.arguments or {}
         try:
-            res = await anyio.to_thread.run_sync(session.call_tool, params.name, params.arguments or {})
+            if by_name[params.name].get("builtin"):
+                session.start()
+                await anyio.to_thread.run_sync(session.eval_js, "1", {})
+                res = {"ok": True, "value": await anyio.to_thread.run_sync(session.events, int(args.get("since", 0)), int(args.get("limit", 50)))}
+            else:
+                res = await anyio.to_thread.run_sync(session.call_tool, params.name, args)
         except Exception as e:
             res = {"ok": False, "error": f"{type(e).__name__}: {e}"}
         if res.get("ok"):
-            text = json.dumps(res.get("value"), ensure_ascii=False, indent=1)
-            return types.CallToolResult(content=[types.TextContent(text=text)])
+            image, value = split_image(res.get("value"))
+            content = [types.TextContent(text=json.dumps(value, ensure_ascii=False, indent=1))]
+            if image:
+                content.insert(0, types.ImageContent(data=base64.b64encode(image).decode(), mime_type="image/png"))
+            return types.CallToolResult(content=content)
         return types.CallToolResult(content=[types.TextContent(text=res.get("error", "failed"))], is_error=True)
 
     server = Server(target.get("name", "any2mcp-target"), on_list_tools=list_tools, on_call_tool=call_tool)

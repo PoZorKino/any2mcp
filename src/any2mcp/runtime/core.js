@@ -7,6 +7,10 @@ const A2M = {
   converters: [],
   afterJob: [],
   frameHooks: [],
+  events: [],
+  eventSeq: 0,
+  setupSrc: null,
+  setupDone: false,
   beforeDirect: [],
 };
 
@@ -16,6 +20,37 @@ function tool(name, fn) {
 
 function pumpSpec(spec) {
   A2M.pumpSpec = spec;
+}
+
+function setupSpec(src) {
+  A2M.setupSrc = src;
+}
+
+function emit(type, data) {
+  A2M.events.push({ seq: ++A2M.eventSeq, t: Date.now(), type, data: toPlain(data, 3) });
+  if (A2M.events.length > 1000) A2M.events.splice(0, A2M.events.length - 1000);
+}
+
+function ensureSetup() {
+  if (A2M.setupDone || !A2M.setupSrc) return;
+  A2M.setupDone = true;
+  try {
+    compileSnippet(A2M.setupSrc)({});
+  } catch (e) {
+    A2M.setupDone = false;
+    throw e;
+  }
+}
+
+const PRESENT_SYMBOLS = ["SDL_GL_SwapWindow", "glXSwapBuffers", "eglSwapBuffers", "vkQueuePresentKHR", "SwapBuffers", "wglSwapBuffers", "SDL_RenderPresent"];
+
+function autoPumpAddress(candidates) {
+  for (const name of candidates || PRESENT_SYMBOLS) {
+    let a = null;
+    try { a = N.sym(name); } catch (e) {}
+    if (a) return { name, address: a };
+  }
+  return null;
 }
 
 function pumpAt(address) {
@@ -109,6 +144,12 @@ function ensurePump() {
   if (spec.kind === "native") pumpAt(N.sym(spec.symbol, spec.module));
   else if (spec.kind === "mono") pumpAt(M.methodAddress(spec.class, spec.method));
   else if (spec.kind === "address") pumpAt(spec.address);
+  else if (spec.kind === "auto") {
+    const found = autoPumpAddress(spec.symbols);
+    if (!found) throw new Error("no present/swap function found yet (" + (spec.symbols || PRESENT_SYMBOLS).join(", ") + ")");
+    A2M.pumpSpec = { kind: "native", symbol: found.name, auto: true };
+    pumpAt(found.address);
+  }
 }
 
 function schedule(fn, depth) {
@@ -117,6 +158,11 @@ function schedule(fn, depth) {
   } catch (e) {
     return Promise.resolve({ ok: false, error: "pump setup failed: " + errorText(e) });
   }
+  const job0 = fn;
+  fn = () => {
+    ensureSetup();
+    return job0();
+  };
   if (!A2M.pump) {
     for (const hook of A2M.beforeDirect) hook();
     return new Promise((resolve) => runJob({ fn, resolve, timer: null, depth }));
@@ -185,6 +231,9 @@ rpc.exports = {
       runtimes: runtimes(),
       tools: Object.keys(A2M.tools),
       pump: A2M.pump ? "on" : A2M.pumpSpec ? "pending" : "off",
+      pump_spec: A2M.pumpSpec,
+      setup: A2M.setupSrc ? (A2M.setupDone ? "done" : "pending") : "none",
+      events: A2M.eventSeq,
     };
   },
   callTool(name, args) {
@@ -200,6 +249,11 @@ rpc.exports = {
       return Promise.resolve({ ok: false, error: errorText(e) });
     }
     return schedule(() => fn(args || {}));
+  },
+  events(since, limit) {
+    const s0 = since || 0;
+    const list = A2M.events.filter((e) => e.seq > s0);
+    return { last: A2M.eventSeq, events: list.slice(-(limit || 100)) };
   },
   memscan(op, args) {
     try {

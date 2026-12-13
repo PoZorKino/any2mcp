@@ -245,7 +245,105 @@ const N = (() => {
     });
   }
 
+  function num(p) {
+    return parseInt(ptr(p).toString(), 16);
+  }
+
+  function moduleRanges(name) {
+    const m = name ? Process.getModuleByName(name) : Process.mainModule;
+    const end = m.base.add(m.size);
+    return { module: m, ranges: Process.enumerateRanges({ protection: "rw-", coalesce: true }).filter((r) => r.base.compare(end) < 0 && r.base.add(r.size).compare(m.base) > 0) };
+  }
+
+  function pointersInto(ranges, windows, limit, budget) {
+    windows.sort((a, b) => a.lo - b.lo);
+    const out = [];
+    let scanned = 0;
+    const CHUNK = 1 << 20;
+    for (const r of ranges) {
+      if (cloaked(r.base)) continue;
+      for (let off = 0; off < r.size; off += CHUNK) {
+        if (scanned > budget || out.length >= limit) return out;
+        const n = Math.min(CHUNK, r.size - off);
+        let buf;
+        try { buf = r.base.add(off).readByteArray(n); } catch (e) { continue; }
+        scanned += n;
+        const u = new Uint32Array(buf, 0, (n >> 3) << 1);
+        const base = num(r.base.add(off));
+        for (let i = 0; i < u.length; i += 2) {
+          const hi = u[i + 1];
+          if (hi === 0 || hi > 0x7fff) continue;
+          const v = hi * 4294967296 + u[i];
+          let lo = 0, top = windows.length - 1, hit = -1;
+          while (lo <= top) {
+            const mid = (lo + top) >> 1;
+            if (windows[mid].lo <= v) { hit = mid; lo = mid + 1; } else top = mid - 1;
+          }
+          for (let j = hit; j >= 0 && j > hit - 4; j--) {
+            const w = windows[j];
+            if (v >= w.lo && v <= w.hi) {
+              out.push({ at: base + i * 4, value: v, window: w });
+              break;
+            }
+          }
+          if (out.length >= limit) return out;
+        }
+      }
+    }
+    return out;
+  }
+
+  function resolveChain(c) {
+    try {
+      return chain(rel(c.module, c.offset), c.offsets);
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function pointerScan(address, opts) {
+    opts = opts || {};
+    const target = num(address);
+    const maxOff = opts.maxOffset || 0x400;
+    const depth = opts.depth || 2;
+    const { module: mod, ranges: statics } = moduleRanges(opts.module);
+    const modBase = num(mod.base);
+    const hex = (n) => "0x" + n.toString(16);
+    const chains = [];
+    const top = { lo: target - maxOff, hi: target, target };
+    for (const h of pointersInto(statics, [top], 200, 64 << 20)) {
+      chains.push({ module: mod.name, offset: hex(h.at - modBase), offsets: [0, target - h.value] });
+    }
+    if (depth >= 2) {
+      const heap = Process.enumerateRanges({ protection: "rw-", coalesce: true });
+      const mids = pointersInto(heap, [top], 4000, opts.budget || 768 << 20);
+      const windows = mids.map((m) => ({ lo: m.at - maxOff, hi: m.at, mid: m }));
+      if (windows.length) {
+        for (const h of pointersInto(statics, windows, 400, 64 << 20)) {
+          const m = h.window.mid;
+          chains.push({ module: mod.name, offset: hex(h.at - modBase), offsets: [0, m.at - h.value, target - m.value] });
+        }
+      }
+    }
+    const good = [];
+    const seen = new Set();
+    for (const c of chains) {
+      const key = c.offset + c.offsets.join(",");
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const r = resolveChain(c);
+      if (r && num(r) === target) {
+        c.offsets = c.offsets.map((o) => "0x" + o.toString(16));
+        c.use = "N.chain(N.rel(" + JSON.stringify(c.module) + ", " + c.offset + "), [" + c.offsets.join(", ") + "])";
+        good.push(c);
+      }
+    }
+    good.sort((a, b) => a.offsets.length - b.offsets.length);
+    return { target: ptr(address).toString(), found: good.length, chains: good.slice(0, opts.limit || 20) };
+  }
+
   function scanOp(op, args) {
+    if (op === "pointers") return pointerScan(args.address, args);
     args = args || {};
     if (op === "scan") return scan(args.value, args.type, args);
     if (op === "next") return next(args.test);
@@ -253,5 +351,22 @@ const N = (() => {
     throw new Error("scan ops: scan, next, results");
   }
 
-  return { sym, rel, fn, call, read, write, struct, writeStruct, chain, addr, catalog, scan, next, results, describe, scanOp, types: Object.keys(readers) };
+  const hooks = {};
+
+  function hook(target, onEnter, onLeave, moduleName) {
+    const a = sym(target, moduleName);
+    const key = a.toString();
+    if (hooks[key]) hooks[key].detach();
+    hooks[key] = Interceptor.attach(a, {
+      onEnter(args) {
+        if (onEnter) try { onEnter.call(this, args); } catch (e) { emit("hook_error", { at: key, error: String(e) }); }
+      },
+      onLeave(ret) {
+        if (onLeave) try { onLeave.call(this, ret); } catch (e) { emit("hook_error", { at: key, error: String(e) }); }
+      },
+    });
+    return a;
+  }
+
+  return { hook, sym, rel, fn, call, read, write, struct, writeStruct, chain, addr, catalog, scan, next, results, describe, scanOp, pointerScan, types: Object.keys(readers) };
 })();

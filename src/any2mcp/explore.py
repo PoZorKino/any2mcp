@@ -6,8 +6,9 @@ from typing import Any
 import anyio
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.mcpserver.utilities.types import Image
 
-from .server_template import Session
+from .server_template import Session, split_image
 from .verify import verify_server
 from .workspace import Workspace
 
@@ -19,6 +20,8 @@ N (native): N.sym(name, module?), N.rel(module, offset), N.read(addr|symbol, typ
 M (mono/unity): M.cls("Ns.Class"), M.get(target, "fieldOrProperty"), M.set(target, name, value), M.call(target, "Method", ...args), M.new("Ns.Class", ...ctorArgs),
   M.list(arrayOrList), M.find(items, "ClassName"), M.first(items, "ClassName"), M.is(obj, "ClassName"), M.dump(obj, depth), M.str(obj).
   target = class name string, M.cls(...) or an object. structs come back as objects; set a struct with a plain {X:1,Y:2}.
+G (graphics + input, OpenGL / SDL games): G.screenshot({maxWidth}) returns an image, G.hold(keys, frames) / G.tap(keys) press keys. Both need a pump on the render thread, pump(kind="auto").
+emit(type, data) records an event the agent can read later with get_events. M.hook / N.hook run a callback when the program calls a method/function.
 With a pump set, a snippet or tool can return a Promise: waitFrames(n) resolves after n game frames, onFrame(fn) runs fn every frame while it returns true.
 P (python: Ren'Py, pygame, any app with CPython inside): P.run(pythonCode, args) runs python in the program's __main__ with the GIL held and returns the result as JSON.
   For python programs, save tools with lang="python": the body is python, `args` is a dict, use return or a bare expression.
@@ -182,6 +185,14 @@ async def scan_next(value: float | None = None, test: str | None = None) -> dict
 
 
 @mcp.tool()
+async def scan_pointers(address: str, max_offset: int = 1024, depth: int = 2, module: str | None = None) -> dict:
+    """Find a stable way to reach a heap address (one with stable: false) after restarts: pointer chains that start
+    at a fixed offset in a module (main module by default) and follow up to depth pointers, each landing at most max_offset
+    bytes before the next step. Every returned chain was checked live. Put its `use` expression in a tool."""
+    return unwrap(await blocking(session().memscan, "pointers", {"address": address, "maxOffset": max_offset, "depth": depth, "module": module}))
+
+
+@mcp.tool()
 async def scan_results(limit: int = 50) -> dict:
     """Current scan candidates with their live values and where they live."""
     return unwrap(await blocking(session().memscan, "results", {"limit": limit}))
@@ -200,10 +211,59 @@ async def run_py(code: str, args: dict | None = None) -> str:
     return json.dumps(unwrap(await blocking(session().eval_js, "P.run(args.code, args.args)", {"code": code, "args": args or {}})), ensure_ascii=False, indent=1)
 
 
+STANDARD_TOOLS = {
+    "screenshot": {
+        "name": "screenshot",
+        "description": "what the game shows right now, as an image",
+        "params": {"max_width": {"type": "integer", "description": "pixels, default 640"}},
+        "readonly": True,
+        "example": {},
+        "js": "return G.screenshot({maxWidth: args.max_width || 640})",
+    },
+    "press_keys": {
+        "name": "press_keys",
+        "description": "hold keys for some frames, then let go. keys like left, right, up, down, space, return, escape, a-z, 0-9, shift, ctrl",
+        "params": {"keys": {"type": "array", "items": {"type": "string"}}, "frames": {"type": "integer", "description": "60 = about 1 second, default 6"}},
+        "required": ["keys"],
+        "readonly": False,
+        "js": "return G.hold(args.keys, args.frames || 6)",
+    },
+}
+
+
 @mcp.tool()
-async def pump(kind: str, class_name: str | None = None, method: str | None = None, symbol: str | None = None, module: str | None = None, address: str | None = None) -> dict:
+async def screenshot(max_width: int = 640) -> list:
+    """See what the program shows right now (OpenGL games). Needs a pump on the render thread: pump(kind="auto")."""
+    res = unwrap(await blocking(session().eval_js, "G.screenshot({maxWidth: args.w})", {"w": max_width}))
+    data, rest = split_image(res)
+    return [Image(data=data, format="png"), json.dumps(rest)]
+
+
+@mcp.tool()
+async def press(keys: list[str], frames: int = 6) -> dict:
+    """Hold keys in an SDL game for some frames (60 = about a second), then release. Works for games that read
+    SDL keyboard state or SDL key events. Needs a pump: pump(kind="auto")."""
+    return unwrap(await blocking(session().eval_js, "G.hold(args.keys, args.frames)", {"keys": keys, "frames": frames}))
+
+
+@mcp.tool()
+async def add_standard_tools(screenshot: bool = True, keys: bool = True) -> dict:
+    """Save the generic screenshot and press_keys tools into the generated server, for games where you can't
+    (or don't need to) read internal state. Combine them with your own state tools."""
+    w = ws()
+    for name, on in (("screenshot", screenshot), ("press_keys", keys)):
+        if on:
+            w.upsert_tool(dict(STANDARD_TOOLS[name]))
+    await blocking(reload)
+    return {"tools": [t["name"] for t in w.tools()]}
+
+
+@mcp.tool()
+async def pump(kind: str, class_name: str | None = None, method: str | None = None, symbol: str | None = None, module: str | None = None, address: str | None = None, symbols: list[str] | None = None) -> dict:
     """Run every tool call on the target's own main thread, inside a function it calls every frame.
-    kind=mono: class_name + method, like Microsoft.Xna.Framework.Game + Tick. kind=native: symbol (+module). kind=address: address. kind=off removes it."""
+    kind=mono: class_name + method, like Microsoft.Xna.Framework.Game + Tick. kind=native: symbol (+module). kind=address: address.
+    kind=auto: the first present/swap call that exists (SDL_GL_SwapWindow, glXSwapBuffers, eglSwapBuffers, vkQueuePresentKHR...), works for most rendered games; symbols overrides the list.
+    kind=off removes it."""
     w = ws()
     t = w.target()
     if kind == "off":
@@ -214,6 +274,8 @@ async def pump(kind: str, class_name: str | None = None, method: str | None = No
         t["pump"] = {"kind": "native", "symbol": symbol, "module": module}
     elif kind == "address":
         t["pump"] = {"kind": "address", "address": address}
+    elif kind == "auto":
+        t["pump"] = {"kind": "auto", **({"symbols": symbols} if symbols else {})}
     else:
         raise ValueError("kind is mono, native, address or off")
     w.save_target(t)
@@ -222,6 +284,32 @@ async def pump(kind: str, class_name: str | None = None, method: str | None = No
     await blocking(reload)
     probe = await blocking(s.eval_js, "1", {})
     return {"pump": t.get("pump"), "probe": probe}
+
+
+@mcp.tool()
+async def setup(js: str | None = None) -> dict:
+    """JavaScript that runs once inside the program before the first tool call (on the game thread when a pump is set).
+    Use it for hooks that record events: M.hook("Ns.Player", "Die", (self, args) => emit("death", {hp: M.get(self, "Health")})),
+    N.hook("symbol", function (args) { emit("damage", {amount: args[0].toInt32()}) }).
+    The generated server then gets a get_events tool. js=null clears it."""
+    w = ws()
+    t = w.target()
+    if js:
+        t["setup"] = js
+    else:
+        t.pop("setup", None)
+    w.save_target(t)
+    s = session()
+    s.target = t
+    await blocking(reload)
+    probe = await blocking(s.eval_js, "1", {})
+    return {"setup": bool(js), "probe": probe}
+
+
+@mcp.tool()
+async def events(since: int = 0, limit: int = 50) -> dict:
+    """Events recorded by emit() in setup hooks or tools, newest last."""
+    return await blocking(session().events, since, limit)
 
 
 @mcp.tool()

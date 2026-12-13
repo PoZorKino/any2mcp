@@ -112,8 +112,12 @@ const M = (() => {
   }
 
   function unpinAll() {
+    unpinTo(0);
+  }
+
+  function unpinTo(mark) {
     if (!api || !api.mono_gchandle_free) return;
-    while (pins.length) api.mono_gchandle_free(pins.pop());
+    while (pins.length > mark) api.mono_gchandle_free(pins.pop());
   }
 
   class MObj {
@@ -672,6 +676,42 @@ const M = (() => {
     return api.mono_compile_method(info.method);
   }
 
+  const hooked = {};
+
+  function hook(clsName, method, onEnter, onLeave) {
+    bind();
+    const k = cls(clsName).klass;
+    const info = findMethod(k, method);
+    if (!info) throw new Error("no method " + method + " on " + clsName);
+    const addr = api.mono_compile_method(info.method);
+    const key = addr.toString();
+    if (hooked[key]) hooked[key].detach();
+    const isStatic = info.isStatic;
+    hooked[key] = Interceptor.attach(addr, {
+      onEnter(args) {
+        this.mark = pins.length;
+        if (!onEnter) return;
+        try {
+          const self = isStatic ? null : new MObj(args[0]);
+          const raw = [];
+          for (let i = isStatic ? 0 : 1; i < (isStatic ? 0 : 1) + info.params.length; i++) raw.push(args[i]);
+          this.self = self;
+          onEnter.call(this, self, raw);
+        } catch (e) {
+          emit("hook_error", { at: clsName + "." + method, error: String(e) });
+        } finally {
+          if (!onLeave) unpinTo(this.mark);
+        }
+      },
+      onLeave(ret) {
+        if (!onLeave) return;
+        try { onLeave.call(this, this.self || null, ret); } catch (e) { emit("hook_error", { at: clsName + "." + method, error: String(e) }); }
+        finally { unpinTo(this.mark); }
+      },
+    });
+    return addr;
+  }
+
   const SYSTEM = /^(mscorlib|System(\..*)?|Mono\..*|Microsoft\..*|netstandard|UnityEngine(\..*)?|Unity\..*|FNA|Steamworks\.NET|Newtonsoft\.Json|Assembly-CSharp-firstpass)$/;
 
   function catalog(opts) {
@@ -730,5 +770,5 @@ const M = (() => {
     }
   });
 
-  return { cls, get, set, call, new: create, list, find, first, is, dump, str: toString, methodAddress, catalog, images: () => images().map((i) => i.name), attachThread };
+  return { hook, cls, get, set, call, new: create, list, find, first, is, dump, str: toString, methodAddress, catalog, images: () => images().map((i) => i.name), attachThread };
 })();

@@ -53,7 +53,8 @@ async def verify_server(path: Path, call_all: bool = False, timeout: float = 60)
                     if (t.input_schema or {}).get("type") != "object":
                         report["problems"].append(f"{t.name}: input schema root is not an object")
                     spec = saved.get(t.name, {})
-                    should_call = spec.get("readonly") or call_all
+                    hinted = bool(t.annotations and t.annotations.read_only_hint)
+                    should_call = spec.get("readonly") or hinted or call_all
                     if not should_call:
                         entry["status"] = "skipped (not readonly)"
                         report["tools"].append(entry)
