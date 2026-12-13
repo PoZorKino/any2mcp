@@ -9,13 +9,14 @@ import pytest
 
 from conftest import EXAMPLES, explore
 
-pytestmark = pytest.mark.anyio
+
 
 
 def last_int(text: str, key: str) -> int:
     return int(re.findall(rf"{key}=(\d+)", text)[-1])
 
 
+@pytest.mark.anyio
 async def test_native_symbols(native_toys, explore_home):
     async with explore(explore_home) as ex:
         info = await ex.call("target", name="toy", spawn=[str(native_toys / "toy")], cwd=str(native_toys))
@@ -33,6 +34,7 @@ async def test_native_symbols(native_toys, explore_home):
         assert report["ok"], report
 
 
+@pytest.mark.anyio
 async def test_scan_and_pointer_chain(native_toys, explore_home):
     async with explore(explore_home) as ex:
         await ex.call("target", name="heap", spawn=[str(native_toys / "heaptoy")], cwd=str(native_toys))
@@ -59,6 +61,7 @@ async def test_scan_and_pointer_chain(native_toys, explore_home):
         assert 0 <= value <= 99
 
 
+@pytest.mark.anyio
 async def test_hooks_and_events(native_toys, explore_home):
     async with explore(explore_home) as ex:
         await ex.call("target", name="hooks", spawn=[str(native_toys / "toy")], cwd=str(native_toys))
@@ -72,6 +75,7 @@ async def test_hooks_and_events(native_toys, explore_home):
         assert info["pump_spec"]["symbol"] == "tick"
 
 
+@pytest.mark.anyio
 async def test_python(explore_home):
     py = os.environ.get("ANY2MCP_TEST_PYTHON") or ("/usr/bin/python3" if os.path.exists("/usr/bin/python3") else shutil.which("python3"))
     toy = EXAMPLES / "python-toy"
@@ -101,6 +105,7 @@ def mono_command():
     return None
 
 
+@pytest.mark.anyio
 async def test_mono(explore_home):
     cmd = mono_command()
     if not cmd:
@@ -121,6 +126,7 @@ async def test_mono(explore_home):
         assert report["ok"], report
 
 
+@pytest.mark.anyio
 async def test_screenshot_and_keys(gl_toy, explore_home):
     import base64
     import struct
@@ -142,5 +148,99 @@ async def test_screenshot_and_keys(gl_toy, explore_home):
         await ex.call("press", keys=["right", "up"], frames=20)
         assert "coin!" in await ex.call("log", lines=10)
         await ex.call("add_standard_tools")
+        report = await ex.call("verify")
+        assert report["ok"], report
+
+
+@pytest.mark.anyio
+async def test_snapshot_diff(native_toys, explore_home):
+    async with explore(explore_home) as ex:
+        await ex.call("target", name="diff", spawn=[str(native_toys / "toy")], cwd=str(native_toys))
+        await ex.call("snapshot", code='N.struct("player", {hp: ["int", 0], coins: ["int", 4], x: ["float", 8], name: ["cstring", 16]})')
+        await asyncio.sleep(2.2)
+        d = await ex.call("diff")
+        paths = {c["path"] for c in d["changes"]}
+        assert "x" in paths and "coins" in paths
+        assert "hp" not in paths and "name" not in paths
+        x = [c for c in d["changes"] if c["path"] == "x"][0]
+        assert x["delta"] > 0
+        mem = await ex.call("snapshot", name="raw", code='N.dwords("player", 8)')
+        assert mem["saved"] == "raw"
+
+
+def test_doctor_cli():
+    import subprocess
+
+    exe = shutil.which("any2mcp") or str(Path(sys.executable).parent / "any2mcp")
+    res = subprocess.run([exe, "doctor"], capture_output=True, text=True)
+    assert "frida" in res.stdout
+    assert res.returncode == 0, res.stdout
+
+
+@pytest.mark.anyio
+async def test_lua(lua_host, explore_home):
+    host, src = lua_host
+    async with explore(explore_home) as ex:
+        info = await ex.call("target", name="luatoy", spawn=[str(host), str(src / "game.lua")], cwd=str(src))
+        assert "lua" in info["info"]["runtimes"]
+        await ex.call("pump", kind="lua")
+        player = await ex.call("run_lua", code="game.player")
+        assert player["name"] == "knight" and player["inventory"] == ["sword", "shield"]
+        out = await ex.call("run_lua", code="game.player.hp = 70\nreturn {healed = heal(5), echo = args.s}", args={"s": 'a "q" é'})
+        assert out == {"healed": 75, "echo": 'a "q" é'}
+        await ex.call("save_tool", name="get_player", description="player", readonly=True, example={}, lang="lua", js="game.player")
+        report = await ex.call("verify")
+        assert report["ok"], report
+
+
+@pytest.mark.anyio
+async def test_generated_server_restart(native_toys, explore_home):
+    from mcp.client.session import ClientSession
+    from mcp.client.stdio import StdioServerParameters, stdio_client
+    import json as _json
+
+    async with explore(explore_home) as ex:
+        info = await ex.call("target", name="restart", spawn=[str(native_toys / "toy")], cwd=str(native_toys))
+        await ex.call("save_tool", name="get_hp", description="hp", readonly=True, js='return N.read("player", "int")')
+        built = await ex.call("build")
+        await ex.call("stop", kill=True)
+    server = Path(built["server"])
+    uv = shutil.which("uv")
+    params = StdioServerParameters(command=uv, args=["run", "--script", str(server)], cwd=str(server.parent), env={**os.environ, "ANY2MCP_KILL_ON_EXIT": "1"})
+    async with stdio_client(params) as (r, w):
+        async with ClientSession(r, w, read_timeout_seconds=120) as s:
+            await s.initialize()
+            names = {t.name for t in (await s.list_tools()).tools}
+            assert {"get_hp", "target_status", "target_restart"} <= names
+
+            async def call(name, args=None):
+                res = await s.call_tool(name, args or {})
+                assert not res.is_error, res.content
+                return _json.loads(res.content[0].text)
+
+            assert await call("get_hp") == 100
+            st = await call("target_status")
+            assert st["running"] and st["spawned"]
+            first = st["pid"]
+            rs = await call("target_restart")
+            assert rs["pid"] != first
+            assert await call("get_hp") == 100
+            await call("target_restart")
+
+
+@pytest.mark.anyio
+async def test_jvm(java_toy, explore_home):
+    java, classes = java_toy
+    who = 'J.first(J.get(J.get("Game", "INSTANCE"), "entities"), "Player")'
+    async with explore(explore_home) as ex:
+        info = await ex.call("target", name="javatoy", spawn=[java, "-cp", str(classes), "Game"], cwd=str(classes), startup_wait=1.5)
+        assert "jvm" in info["info"]["runtimes"]
+        types = await ex.call("run_js", code='J.list(J.get(J.get("Game", "INSTANCE"), "entities")).map(e => e.type)')
+        assert types == ["Game$Player", "Game$Zombie"]
+        out = await ex.call("run_js", code=f'const p = {who}; J.call(p, "hurt", 7.5); J.set(p, "flying", true); return {{hp: J.get(p, "health"), healed: J.call(p, "heal", 3), flying: J.get(p, "flying"), inv: J.dump(p, 1).inventory}}')
+        assert out == {"hp": 12, "healed": 15, "flying": True, "inv": ["pickaxe"]}
+        z = await ex.call("run_js", code='J.dump(J.call(J.get("Game", "INSTANCE"), "spawn", "zombie", 5.5, 70), 1)')
+        assert z["pos"] == {"$type": "Game$Vec", "x": 5.5, "y": 70}
+        await ex.call("save_tool", name="get_player", description="player", readonly=True, example={}, js=f"return J.dump({who}, 1)")
         report = await ex.call("verify")
         assert report["ok"], report

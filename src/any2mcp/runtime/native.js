@@ -351,6 +351,16 @@ const N = (() => {
     throw new Error("scan ops: scan, next, results");
   }
 
+  function dwords(target, count, offset) {
+    const a = addr(target, offset);
+    return Array.from(new Int32Array(a.readByteArray(4 * (count || 64))));
+  }
+
+  function floats(target, count, offset) {
+    const a = addr(target, offset);
+    return Array.from(new Float32Array(a.readByteArray(4 * (count || 64)))).map((f) => (isFinite(f) ? Math.round(f * 1e4) / 1e4 : String(f)));
+  }
+
   const hooks = {};
 
   function hook(target, onEnter, onLeave, moduleName) {
@@ -368,5 +378,5 @@ const N = (() => {
     return a;
   }
 
-  return { hook, sym, rel, fn, call, read, write, struct, writeStruct, chain, addr, catalog, scan, next, results, describe, scanOp, pointerScan, types: Object.keys(readers) };
+  return { dwords, floats, hook, sym, rel, fn, call, read, write, struct, writeStruct, chain, addr, catalog, scan, next, results, describe, scanOp, pointerScan, types: Object.keys(readers) };
 })();

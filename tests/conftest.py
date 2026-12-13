@@ -78,3 +78,31 @@ def gl_toy(tmp_path_factory):
     out = tmp_path_factory.mktemp("gl")
     subprocess.run(["gcc", "-O1", "-s", "-o", str(out / "gltoy"), str(EXAMPLES / "gl-toy" / "gltoy.c"), "-lSDL2", "-lGL"], check=True)
     return out
+
+
+@pytest.fixture(scope="session")
+def lua_host(tmp_path_factory):
+    if not shutil.which("gcc"):
+        pytest.skip("gcc not installed")
+    out = tmp_path_factory.mktemp("lua")
+    src = EXAMPLES / "lua-toy"
+    for flags in (["-I/usr/include/luajit-2.1", "-lluajit-5.1"], ["-I/usr/include/lua5.4", "-llua5.4"], ["-llua"]):
+        res = subprocess.run(["gcc", "-O1", "-o", str(out / "host"), str(src / "host.c"), *flags], capture_output=True)
+        if res.returncode == 0:
+            return out / "host", src
+    pytest.skip("no lua or luajit headers")
+
+
+@pytest.fixture(scope="session")
+def java_toy(tmp_path_factory):
+    home = os.environ.get("JAVA_HOME")
+    candidates = [os.environ.get("ANY2MCP_TEST_JAVA"), home and str(Path(home) / "bin" / "java"), shutil.which("java"), str(Path.home() / ".local/share/jdk-21/bin/java")]
+    java = next((c for c in candidates if c and Path(c).exists()), None)
+    if not java:
+        pytest.skip("no java")
+    javac = Path(java).with_name("javac")
+    if not javac.exists():
+        pytest.skip("no javac next to java")
+    out = tmp_path_factory.mktemp("java")
+    subprocess.run([str(javac), "-d", str(out), str(EXAMPLES / "java-toy" / "Game.java")], check=True)
+    return java, out

@@ -34,7 +34,7 @@ async def verify_server(path: Path, call_all: bool = False, timeout: float = 60)
     report: dict = {"server": str(path / "server.py"), "tools": [], "problems": []}
     errlog = open(path / "verify.log", "w")
     try:
-        async with stdio_client(StdioServerParameters(command=cmd, args=args, cwd=str(path), env=dict(os.environ)), errlog=errlog) as (r, w):
+        async with stdio_client(StdioServerParameters(command=cmd, args=args, cwd=str(path), env={**os.environ, "ANY2MCP_KILL_ON_EXIT": "1"}), errlog=errlog) as (r, w):
             async with ClientSession(r, w, read_timeout_seconds=timeout) as s:
                 await s.initialize()
                 listed = (await s.list_tools()).tools

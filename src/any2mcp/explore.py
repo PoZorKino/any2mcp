@@ -20,11 +20,16 @@ N (native): N.sym(name, module?), N.rel(module, offset), N.read(addr|symbol, typ
 M (mono/unity): M.cls("Ns.Class"), M.get(target, "fieldOrProperty"), M.set(target, name, value), M.call(target, "Method", ...args), M.new("Ns.Class", ...ctorArgs),
   M.list(arrayOrList), M.find(items, "ClassName"), M.first(items, "ClassName"), M.is(obj, "ClassName"), M.dump(obj, depth), M.str(obj).
   target = class name string, M.cls(...) or an object. structs come back as objects; set a struct with a plain {X:1,Y:2}.
+snapshot(code) + diff() show which fields change when something happens, the fastest way to find the field you want.
 G (graphics + input, OpenGL / SDL games): G.screenshot({maxWidth}) returns an image, G.hold(keys, frames) / G.tap(keys) press keys. Both need a pump on the render thread, pump(kind="auto").
 emit(type, data) records an event the agent can read later with get_events. M.hook / N.hook run a callback when the program calls a method/function.
 With a pump set, a snippet or tool can return a Promise: waitFrames(n) resolves after n game frames, onFrame(fn) runs fn every frame while it returns true.
 P (python: Ren'Py, pygame, any app with CPython inside): P.run(pythonCode, args) runs python in the program's __main__ with the GIL held and returns the result as JSON.
   For python programs, save tools with lang="python": the body is python, `args` is a dict, use return or a bare expression.
+J (java / jvm games): J.cls("pkg.Class"), J.get(target, "field"), J.set(target, "field", value), J.call(target, "method", ...args), J.new("pkg.Class", ...args),
+  J.list(collectionOrArray), J.find/first(items, "ClassName"), J.is, J.dump(obj, depth), J.str(obj). Uses reflection, private fields work. Inner classes are "pkg.Outer$Inner".
+L (lua: LOVE, LuaJIT or Lua 5.x games): pump(kind="lua") hooks the game's lua_pcall, then L.run(luaCode, args) / run_lua run lua in the game's
+  own lua_State between its calls and return the result as JSON. Save lua tools with lang="lua": `args` is a lua table.
 A snippet can be an expression or a function body with return. Tool bodies get their input in `args`.
 Games are not thread safe: before calling game code, set a pump on a per-frame method so calls run on the game thread."""
 
@@ -69,6 +74,14 @@ def unwrap(res):
 
 def default_root() -> Path:
     return Path(os.environ.get("ANY2MCP_HOME", Path.cwd() / "any2mcp-servers"))
+
+
+@mcp.tool()
+async def doctor() -> list[dict]:
+    """Check the setup before starting: frida, uv, ptrace permissions, display. Each failing check has a fix."""
+    from .doctor import run
+
+    return await blocking(run)
 
 
 @mcp.tool()
@@ -258,11 +271,84 @@ async def add_standard_tools(screenshot: bool = True, keys: bool = True) -> dict
     return {"tools": [t["name"] for t in w.tools()]}
 
 
+SNAPSHOTS: dict[str, dict] = {}
+
+
+def deep_diff(a, b, path="", out=None, limit=150):
+    out = [] if out is None else out
+    if len(out) >= limit:
+        return out
+    if isinstance(a, dict) and isinstance(b, dict):
+        for k in sorted(set(a) | set(b), key=str):
+            p = f"{path}.{k}" if path else str(k)
+            if k not in a:
+                out.append({"path": p, "added": b[k]})
+            elif k not in b:
+                out.append({"path": p, "removed": a[k]})
+            else:
+                deep_diff(a[k], b[k], p, out, limit)
+    elif isinstance(a, list) and isinstance(b, list):
+        for i in range(max(len(a), len(b))):
+            p = f"{path}[{i}]"
+            if i >= len(a):
+                out.append({"path": p, "added": b[i]})
+            elif i >= len(b):
+                out.append({"path": p, "removed": a[i]})
+            else:
+                deep_diff(a[i], b[i], p, out, limit)
+    elif a != b:
+        entry = {"path": path or "(value)", "before": a, "after": b}
+        if isinstance(a, (int, float)) and isinstance(b, (int, float)) and not isinstance(a, bool):
+            entry["delta"] = round(b - a, 6)
+        out.append(entry)
+    return out
+
+
+async def run_snippet(code: str, lang: str, args: dict | None):
+    if lang == "python":
+        return unwrap(await blocking(session().eval_js, "P.run(args.code, args.args)", {"code": code, "args": args or {}}))
+    if lang == "lua":
+        return unwrap(await blocking(session().eval_js, "L.run(args.code, args.args)", {"code": code, "args": args or {}}))
+    return unwrap(await blocking(session().eval_js, code, args or {}))
+
+
+@mcp.tool()
+async def snapshot(code: str, name: str = "default", lang: str = "js", args: dict | None = None) -> dict:
+    """Remember the result of a snippet so diff can show what changed later. Good snippets: M.dump(player, 1),
+    N.dwords(address, 64) or N.floats(address, 64) for a raw memory block, vars(game.player) with lang=python.
+    Then do something in the program (press a key, call a tool, let time pass) and call diff with the same name."""
+    value = await run_snippet(code, lang, args)
+    SNAPSHOTS[name] = {"code": code, "lang": lang, "args": args or {}, "value": value}
+    return {"saved": name, "size": len(json.dumps(value))}
+
+
+@mcp.tool()
+async def diff(name: str = "default", keep: bool = False) -> dict:
+    """Run the snapshot's snippet again and list every field that changed (path, before, after, delta).
+    The new result becomes the snapshot unless keep is true, so repeated diffs show step by step changes."""
+    snap = SNAPSHOTS.get(name)
+    if not snap:
+        raise ToolError(f"no snapshot named {name}")
+    value = await run_snippet(snap["code"], snap["lang"], snap["args"])
+    changes = deep_diff(snap["value"], value)
+    if not keep:
+        snap["value"] = value
+    return {"name": name, "changed": len(changes), "changes": changes}
+
+
+@mcp.tool()
+async def run_lua(code: str, args: dict | None = None) -> str:
+    """Run lua inside a game that embeds Lua or LuaJIT (LOVE games and many others). Expression or body with return.
+    Needs pump(kind="lua") first so any2mcp can grab the game's lua_State."""
+    return json.dumps(unwrap(await blocking(session().eval_js, "L.run(args.code, args.args)", {"code": code, "args": args or {}})), ensure_ascii=False, indent=1)
+
+
 @mcp.tool()
 async def pump(kind: str, class_name: str | None = None, method: str | None = None, symbol: str | None = None, module: str | None = None, address: str | None = None, symbols: list[str] | None = None) -> dict:
     """Run every tool call on the target's own main thread, inside a function it calls every frame.
     kind=mono: class_name + method, like Microsoft.Xna.Framework.Game + Tick. kind=native: symbol (+module). kind=address: address.
     kind=auto: the first present/swap call that exists (SDL_GL_SwapWindow, glXSwapBuffers, eglSwapBuffers, vkQueuePresentKHR...), works for most rendered games; symbols overrides the list.
+    kind=lua: the game's lua_pcall, for lua games; it also captures the lua_State run_lua needs.
     kind=off removes it."""
     w = ws()
     t = w.target()
@@ -274,6 +360,8 @@ async def pump(kind: str, class_name: str | None = None, method: str | None = No
         t["pump"] = {"kind": "native", "symbol": symbol, "module": module}
     elif kind == "address":
         t["pump"] = {"kind": "address", "address": address}
+    elif kind == "lua":
+        t["pump"] = {"kind": "lua"}
     elif kind == "auto":
         t["pump"] = {"kind": "auto", **({"symbols": symbols} if symbols else {})}
     else:
@@ -328,11 +416,11 @@ async def save_tool(
     params is a JSON schema properties object, like {"x": {"type": "number"}}.
     readonly marks tools that only read state; verify calls those with example.
     When test is true and example is given, the tool runs once right away and its result comes back.
-    lang="python" makes js a python body instead (for programs with CPython inside)."""
+    lang="python" or lang="lua" makes js a python or lua body instead."""
     w = ws()
     tool = {"name": name, "description": description, "params": params or {}, "required": required or [], "readonly": readonly, "js": js}
-    if lang == "python":
-        tool["lang"] = "python"
+    if lang in ("python", "lua"):
+        tool["lang"] = lang
     if example is not None:
         tool["example"] = example
     w.upsert_tool(tool)

@@ -124,6 +124,17 @@ class Session:
             self.start()
             return fn(*args)
 
+    def status(self) -> dict:
+        running = self.alive()
+        return {"running": running, "pid": self.pid if running else None, "spawned": self.spawned if running else None}
+
+    def restart(self) -> dict:
+        with self.lock:
+            was = self.pid
+            self.stop(kill=True)
+            self.start()
+            return {"restarted": True, "old_pid": was, "pid": self.pid, "spawned": self.spawned}
+
     def info(self):
         return self._rpc(lambda: self.script.exports_sync.info())
 
@@ -202,6 +213,25 @@ def main():
             "readonly": True,
             "builtin": True,
         })
+    builtins = {
+        "target_status": {
+            "name": "target_status",
+            "description": "is the program running, its pid, and whether this server launched it",
+            "params": {},
+            "readonly": True,
+            "builtin": True,
+        },
+        "target_restart": {
+            "name": "target_restart",
+            "description": "close the program if this server launched it and start it again (after a crash or a stuck state). tools keep working afterwards",
+            "params": {},
+            "readonly": False,
+            "builtin": True,
+        },
+    }
+    for name, spec in builtins.items():
+        if not any(t["name"] == name for t in tools):
+            tools.append(spec)
     by_name = {t["name"]: t for t in tools}
     session = Session(target, agent, HERE / "target.log")
 
@@ -223,7 +253,11 @@ def main():
             raise ValueError(f"unknown tool {params.name}")
         args = params.arguments or {}
         try:
-            if by_name[params.name].get("builtin"):
+            if params.name == "target_status":
+                res = {"ok": True, "value": session.status()}
+            elif params.name == "target_restart":
+                res = {"ok": True, "value": await anyio.to_thread.run_sync(session.restart)}
+            elif by_name[params.name].get("builtin"):
                 session.start()
                 await anyio.to_thread.run_sync(session.eval_js, "1", {})
                 res = {"ok": True, "value": await anyio.to_thread.run_sync(session.events, int(args.get("since", 0)), int(args.get("limit", 50)))}
@@ -248,7 +282,7 @@ def main():
     try:
         anyio.run(run)
     finally:
-        session.stop(kill=bool(target.get("kill_on_exit")))
+        session.stop(kill=bool(target.get("kill_on_exit")) or os.environ.get("ANY2MCP_KILL_ON_EXIT") == "1")
 
 
 if __name__ == "__main__":

@@ -15,13 +15,14 @@ Turn a running program into an MCP server. You explore the live process with the
 
 ## The loop
 
+0. Something odd with permissions or launching? `doctor()` lists what's wrong and how to fix it.
 1. `target(name, spawn=[...], cwd=...)` or `target(name, attach="process name")`. Use a short snake_case name.
 2. `info()`: read `runtimes`. That picks the path below.
-3. Explore: `catalog(query)` to find classes, fields, methods or symbols, `members(class)` for one class, `run_js(code)` to read live values. Read before you write.
+3. Explore: `catalog(query)` to find classes, fields, methods or symbols, `members(class)` for one class, `run_js(code)` to read live values. Read before you write. To find which field matters, `snapshot(code)`, make it happen in the program, then `diff()`.
 4. Games: set a `pump` before calling game code (see below). Reads of plain fields work without one, calls and writes from the wrong thread can crash the game.
 5. For each tool: get it working in `run_js` first, then `save_tool(...)` with an `example`. Mark tools that only read state `readonly=True`.
 6. `verify()`: starts the generated server like a real client, lists tools and calls every readonly tool. Fix what fails and verify again. Programs that start in a menu need `verify_setup` first, like `[{"tool": "start_chapter", "args": {"chapter": 1}, "wait": 6}]`, so the readonly tools have something to read.
-7. `build()` returns the `claude mcp add ...` line. Give it to the user.
+7. `build()` returns the `claude mcp add ...` line. Give it to the user. Every generated server also has `target_status` and `target_restart` built in.
 
 ## Picking tools
 
@@ -77,13 +78,28 @@ When reading internals is too much work, or as a complement: `pump(kind="auto")`
 
 Agents can't watch the screen. If something matters between calls (deaths, damage, level changes, dialogue), add `setup` code with `M.hook` / `N.hook` that calls `emit(type, data)`. The server gets a `get_events(since)` tool. Hooks only fire for calls the program makes itself.
 
+### java / jvm
+
+- `J.get("pkg.Class", "staticField")` is the way in, then `J.get(obj, "field")`, `J.call(obj, "method", ...args)`, `J.set`, `J.new`. Reflection, so private fields work. Inner classes are `"pkg.Outer$Inner"`.
+- `J.list` handles arrays, collections and maps (values). `J.dump(obj, 1)` shows fields, collections as lists.
+- Classes from mod loaders and launchers are found through every thread's context class loader.
+- LWJGL games: `pump(kind="auto")` picks `glfwSwapBuffers`, so calls run on the render thread. Without a pump, calls run on a separate attached thread, fine for reads, careful with writes.
+- Objects only live for one call, look them up again from statics.
+
+### lua (LÖVE, LuaJIT, Lua 5.x)
+
+- `pump(kind="lua")` first. It hooks the game's `lua_pcall`, captures the `lua_State` and runs your code there, between the game's own calls.
+- `run_lua(code)`: expression or body with `return`. Start with `return (function() local t = {} for k in pairs(_G) do t[#t+1] = k end return t end)()` to see globals, LÖVE games keep state in globals or modules in `package.loaded`.
+- Save tools with `lang="lua"`, input is the `args` table.
+- With the lua pump, "frames" in waitFrames count the game's lua_pcall calls, which can be several per real frame.
+
 ### frame-timed tools
 
 With a pump set, a tool can return a Promise. `waitFrames(n)` resolves after n frames, `onFrame(fn)` runs fn each frame while it returns true. Use it for tools that hold an input for a while, or that freeze the game between agent moves (set the engine's time scale to 0, play n frames, freeze again).
 
 ### not built yet
 
-il2cpp, Source engine, Unreal and JVM are detected by `info()` but have no helpers yet. You can still go native with `N`, or write frida JS by hand in `run_js`. Tell the user which runtime it is and that helpers for it are planned.
+il2cpp, Source engine and Unreal are detected by `info()` but have no helpers yet. You can still go native with `N`, or write frida JS by hand in `run_js`. Tell the user which runtime it is and that helpers for it are planned.
 
 ## When things break
 

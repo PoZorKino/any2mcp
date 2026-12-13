@@ -12,8 +12,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
-      - name: mono runtime, sdl2, xvfb
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mono-runtime libsdl2-dev libgl-dev xvfb xauth libgl1-mesa-dri
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: mono, sdl2, luajit, xvfb
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mono-runtime libsdl2-dev libgl-dev xvfb xauth libgl1-mesa-dri libluajit-5.1-dev
       - name: build mono toy
         run: dotnet build examples/mono-toy -c Release -o examples/mono-toy/out
       - run: uv sync

@@ -10,6 +10,7 @@ def main():
     p = argparse.ArgumentParser(prog="any2mcp", description="turn a running program into an MCP server")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("explore", help="run the any2mcp MCP server (add this one to your agent)")
+    sub.add_parser("doctor", help="check frida, uv, ptrace and display setup")
     b = sub.add_parser("build", help="write server.py + agent.js into a workspace")
     b.add_argument("workspace")
     v = sub.add_parser("verify", help="start a built server like a client would and call its readonly tools")
@@ -24,6 +25,13 @@ def main():
 
         explore_main()
         return 0
+
+    if args.cmd == "doctor":
+        from .doctor import report
+
+        text, ok = report()
+        print(text)
+        return 0 if ok else 1
 
     from .workspace import Workspace
 

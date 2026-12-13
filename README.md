@@ -1,5 +1,7 @@
 # any2mcp
 
+[![test](https://github.com/PoZorKino/any2mcp/actions/workflows/test.yml/badge.svg)](https://github.com/PoZorKino/any2mcp/actions/workflows/test.yml)
+
 point it at a running game or program, get an MCP server for it.
 
 no api, no source, no mod loader. any2mcp attaches to the process with [frida](https://frida.re), your agent pokes around inside it live, saves the useful bits as tools, and you get a standalone MCP server with tools made for that program:
@@ -22,7 +24,7 @@ the frida mcps that exist give every program the same fixed tools (`hook_functio
 5. `verify` starts the generated server like a real client would and calls every read-only tool
 6. you get one folder: `server.py`, `agent.js`, `tools.json`, and a `claude mcp add ...` line
 
-the generated server is self-contained. it doesn't need any2mcp, just `uv`.
+the generated server is self-contained. it doesn't need any2mcp, just `uv`. every server also gets `target_status` and `target_restart`, so an agent can bring the game back after it crashes it.
 
 ## install
 
@@ -40,6 +42,12 @@ claude mcp add any2mcp -- uv run --directory "$PWD" any2mcp explore
 cp -r skills/any2mcp ~/.claude/skills/
 ```
 
+check the setup:
+
+```bash
+uv run any2mcp doctor
+```
+
 then ask: *"use any2mcp to make an mcp server for ./MyGame, spawn it from its folder"*
 
 ## what works
@@ -50,10 +58,12 @@ then ask: *"use any2mcp to make an mcp server for ./MyGame, spawn it from its fo
 | native without symbols (memory scan, like cheat engine) | works |
 | mono: Unity mono builds, XNA / FNA / MonoGame, MonoKickstart games | works |
 | python: Ren'Py, pygame, anything with CPython inside | works |
+| lua: LÖVE, LuaJIT and Lua 5.x games | works |
+| java / jvm games (JNI + reflection, private fields too) | works |
 | OpenGL + SDL games: screenshots and keyboard input, no reversing | works |
 | Vulkan / DirectX screenshots | not yet |
 | il2cpp Unity | detected, helpers planned |
-| Source engine, Unreal, JVM, Lua | detected, helpers planned |
+| Source engine, Unreal | detected, helpers planned |
 
 game code runs on the game's own thread: you pick a per-frame method as the "pump" and every tool call gets queued into it. reading values from another thread is fine, calling game code from one isn't.
 
@@ -66,7 +76,7 @@ examples/native-toy/build.sh
 uv run any2mcp explore
 ```
 
-`native-toy` is a C loop with a player struct (build it with `-s` to try the scanner). `mono-toy` is a C# game loop, build it with `dotnet build -c Release -o out` and run it on any mono runtime. `python-toy` is a python game loop, spawn it with `python3 toy.py`. `gl-toy` is a tiny SDL2 + OpenGL game (arrows move, collect coins), build it with `gcc -o gltoy gltoy.c -lSDL2 -lGL`.
+`native-toy` is a C loop with a player struct (build it with `-s` to try the scanner). `mono-toy` is a C# game loop, build it with `dotnet build -c Release -o out` and run it on any mono runtime. `python-toy` is a python game loop, spawn it with `python3 toy.py`. `lua-toy` is a C host running a lua game script every frame like LÖVE does, build it with `gcc -o host host.c -I/usr/include/luajit-2.1 -lluajit-5.1`. `java-toy` is a java game loop, `javac -d out Game.java` then spawn `java -cp out Game`. `gl-toy` is a tiny SDL2 + OpenGL game (arrows move, collect coins), build it with `gcc -o gltoy gltoy.c -lSDL2 -lGL`.
 
 ## no symbols? scan for it
 
@@ -82,6 +92,11 @@ values inside the module keep their offset across restarts. heap values don't, t
 
 ## see and play without knowing the internals
 
+![claude collecting every coin in the toy game using only screenshot and press](docs/gltoy.gif)
+
+*claude playing `examples/gl-toy` with only `screenshot` and `press`: look, press keys, look again. 5 coins, 10 presses. the pauses while it thinks are cut.*
+
+
 some games you don't want to reverse at all. for OpenGL + SDL games any2mcp can still give the agent eyes and hands:
 
 ```
@@ -92,6 +107,20 @@ add_standard_tools()                    -> puts screenshot + press_keys into the
 ```
 
 mix them with real state tools when you have them: look at the screen, read `get_player`, press keys.
+
+## find the right field fast
+
+`snapshot` any state, do something in the program, then `diff`:
+
+```
+snapshot(code='N.struct("player", {hp: ["int", 0], coins: ["int", 4], x: ["float", 8], y: ["float", 12], name: ["cstring", 16]})')
+damage(5), then 2 seconds pass
+diff()  -> coins 0 -> 1 (+1), hp 100 -> 95 (-5), x 0.5 -> 21 (+20.5)
+```
+
+(real output from `examples/native-toy`. `y` and `name` didn't change, so they're not listed.)
+
+works on object dumps, raw memory (`N.dwords(addr, 64)`, `N.floats(addr, 64)`) and python (`vars(obj)` with `lang="python"`).
 
 ## heap values and pointer chains
 
@@ -141,6 +170,22 @@ p.inventory.append(args["item"])
 return {"hp": p.hp, "inventory": p.inventory}
 ```
 
+java games go through JNI and reflection, so private fields and inner classes work and no java agent is needed:
+
+```js
+const p = J.first(J.get(J.get("Game", "INSTANCE"), "entities"), "Player")
+J.call(p, "hurt", 7.5)
+J.set(p, "flying", true)
+return J.dump(p, 1)
+```
+
+lua games work the same way. `pump(kind="lua")` hooks the game's own `lua_pcall`, grabs its `lua_State`, and runs your lua there between the game's calls:
+
+```lua
+game.player.gold = game.player.gold + args.n
+return game.player
+```
+
 with a pump set, tools can also wait for game frames (`waitFrames(n)`, `onFrame(fn)`), so you can build "hold right for 20 frames, then report" style tools.
 
 ## tests
@@ -149,7 +194,7 @@ with a pump set, tools can also wait for game frames (`waitFrames(n)`, `onFrame(
 uv run pytest tests -v
 ```
 
-the suite drives `any2mcp explore` over stdio like a real agent: native with symbols, stripped binary with scan + pointer chain, hooks and events, python, mono, and an SDL/OpenGL game played through screenshots and keys. the mono test needs `examples/mono-toy` built and `mono` installed, otherwise it skips. CI runs all of it on ubuntu.
+the suite drives `any2mcp explore` over stdio like a real agent: native with symbols, stripped binary with scan + pointer chain, hooks and events, python, lua, java, mono, an SDL/OpenGL game played through screenshots and keys, and restarting a target from a generated server. the mono test needs `examples/mono-toy` built and `mono` installed, otherwise it skips. CI runs all of it on ubuntu.
 
 ## known issues
 
@@ -165,6 +210,7 @@ single-player and your own stuff only. no online games, nothing with anti-cheat,
 
 ```bash
 any2mcp explore              # the MCP server your agent talks to
+any2mcp doctor               # check frida, uv, ptrace and display
 any2mcp build <workspace>    # write server.py + agent.js
 any2mcp verify <workspace>   # run the built server like a client, call read-only tools
 any2mcp agent <workspace>    # print the frida agent

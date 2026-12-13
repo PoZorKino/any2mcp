@@ -7,6 +7,7 @@ const A2M = {
   converters: [],
   afterJob: [],
   frameHooks: [],
+  beforeJob: [],
   events: [],
   eventSeq: 0,
   setupSrc: null,
@@ -42,7 +43,7 @@ function ensureSetup() {
   }
 }
 
-const PRESENT_SYMBOLS = ["SDL_GL_SwapWindow", "glXSwapBuffers", "eglSwapBuffers", "vkQueuePresentKHR", "SwapBuffers", "wglSwapBuffers", "SDL_RenderPresent"];
+const PRESENT_SYMBOLS = ["SDL_GL_SwapWindow", "glfwSwapBuffers", "glXSwapBuffers", "eglSwapBuffers", "vkQueuePresentKHR", "SwapBuffers", "wglSwapBuffers", "SDL_RenderPresent"];
 
 function autoPumpAddress(candidates) {
   for (const name of candidates || PRESENT_SYMBOLS) {
@@ -53,10 +54,11 @@ function autoPumpAddress(candidates) {
   return null;
 }
 
-function pumpAt(address) {
+function pumpAt(address, before) {
   if (A2M.pump) A2M.pump.detach();
   A2M.pump = Interceptor.attach(ptr(address), {
-    onEnter() {
+    onEnter(args) {
+      if (before) before(args);
       runFrameHooks();
       drainQueue();
     },
@@ -104,6 +106,9 @@ function finishJob(job, out) {
 }
 
 function runJob(job) {
+  for (const hook of A2M.beforeJob) {
+    try { hook(); } catch (e) {}
+  }
   let value;
   try {
     value = job.fn();
@@ -144,6 +149,7 @@ function ensurePump() {
   if (spec.kind === "native") pumpAt(N.sym(spec.symbol, spec.module));
   else if (spec.kind === "mono") pumpAt(M.methodAddress(spec.class, spec.method));
   else if (spec.kind === "address") pumpAt(spec.address);
+  else if (spec.kind === "lua") pumpAt(L.pumpAddress(), L.capture);
   else if (spec.kind === "auto") {
     const found = autoPumpAddress(spec.symbols);
     if (!found) throw new Error("no present/swap function found yet (" + (spec.symbols || PRESENT_SYMBOLS).join(", ") + ")");
@@ -213,8 +219,8 @@ function runtimes() {
   if (Module.findGlobalExportByName("il2cpp_domain_get")) found.push("il2cpp");
   if (Module.findGlobalExportByName("CreateInterface")) found.push("source-engine");
   if (Module.findGlobalExportByName("PyRun_SimpleString")) found.push("python");
-  if (Process.findModuleByName("libjvm.so") || Process.findModuleByName("jvm.dll")) found.push("jvm");
-  if (Module.findGlobalExportByName("lua_pcall") || Module.findGlobalExportByName("luaL_loadstring")) found.push("lua");
+  if (Module.findGlobalExportByName("JNI_GetCreatedJavaVMs")) found.push("jvm");
+  if (Module.findGlobalExportByName("luaL_loadstring")) found.push("lua");
   found.push("native");
   return found;
 }

@@ -9,3 +9,6 @@ examples/mono-toy/obj/
 examples/mono-toy/out/
 examples/native-toy/heaptoy
 examples/gl-toy/gltoy
+examples/lua-toy/host-luajit
+examples/lua-toy/host-lua
+examples/java-toy/out/
