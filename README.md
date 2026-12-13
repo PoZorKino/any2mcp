@@ -62,6 +62,11 @@ then ask: *"use any2mcp to make an mcp server for ./MyGame, spawn it from its fo
 | java / jvm games (JNI + reflection, private fields too) | works |
 | OpenGL + SDL games: screenshots and keyboard input, no reversing | works |
 | Vulkan / DirectX screenshots | not yet |
+| .NET 5+ / CoreCLR apps and games (through the app's own hostfxr) | works |
+| node.js (through its built-in inspector) | works, electron untested |
+| tcl, perl, guile scheme | works |
+| bash, zsh | works |
+| vim (vimscript), neovim (lua + vimscript) | works |
 | il2cpp Unity | detected, helpers planned |
 | Source engine, Unreal | detected, helpers planned |
 
@@ -76,7 +81,7 @@ examples/native-toy/build.sh
 uv run any2mcp explore
 ```
 
-`native-toy` is a C loop with a player struct (build it with `-s` to try the scanner). `mono-toy` is a C# game loop, build it with `dotnet build -c Release -o out` and run it on any mono runtime. `python-toy` is a python game loop, spawn it with `python3 toy.py`. `lua-toy` is a C host running a lua game script every frame like LÖVE does, build it with `gcc -o host host.c -I/usr/include/luajit-2.1 -lluajit-5.1`. `java-toy` is a java game loop, `javac -d out Game.java` then spawn `java -cp out Game`. `gl-toy` is a tiny SDL2 + OpenGL game (arrows move, collect coins), build it with `gcc -o gltoy gltoy.c -lSDL2 -lGL`.
+`native-toy` is a C loop with a player struct (build it with `-s` to try the scanner). `mono-toy` is a C# game loop, build it with `dotnet build -c Release -o out` and run it on any mono runtime. `python-toy` is a python game loop, spawn it with `python3 toy.py`. `lua-toy` is a C host running a lua game script every frame like LÖVE does, build it with `gcc -o host host.c -I/usr/include/luajit-2.1 -lluajit-5.1`. `dotnet-toy` is a .NET 8 game loop (`dotnet build -c Release -o out`, spawn `dotnet out/NetToy.dll`). `node-toy` is a node game loop (spawn `node --inspect-port=0 game.js`). `script-toys` has tiny games for tcl, perl, guile, bash, zsh, vim and neovim. `java-toy` is a java game loop, `javac -d out Game.java` then spawn `java -cp out Game`. `gl-toy` is a tiny SDL2 + OpenGL game (arrows move, collect coins), build it with `gcc -o gltoy gltoy.c -lSDL2 -lGL`.
 
 ## no symbols? scan for it
 
@@ -179,6 +184,30 @@ J.set(p, "flying", true)
 return J.dump(p, 1)
 ```
 
+.NET games (anything on CoreCLR, .NET 5 and newer) get the same treatment through a tiny helper assembly that any2mcp loads into the running runtime with the app's own `hostfxr`:
+
+```js
+const f = Net.first(Net.get(Net.get("Game", "Instance"), "entities"), "Farmer")
+Net.call(f, "Spend", 120)
+Net.set(f, "Position", {X: 42, Y: 7})
+return Net.dump(f, 1)
+```
+
+and for programs built on an interpreter, write tools in their own language with `run_code(lang, code)` / `save_tool(..., lang=...)`:
+
+| lang | how it gets in |
+| --- | --- |
+| `python` | CPython C API with the GIL held |
+| `lua` | the game's own `lua_State`, grabbed from `lua_pcall` |
+| `node` | node's inspector (SIGUSR1), `require` works |
+| `tcl` | `Tcl_EvalEx` on the app's interpreter |
+| `perl` | `eval_pv` on the running interpreter, results through JSON::PP |
+| `scheme` | guile's `scm_c_eval_string` |
+| `bash` / `zsh` | the shell's own parser, state changes stick |
+| `vim` | vimscript through `eval_to_string` / `execute()` |
+
+interpreters that wait in an event loop use `pump(kind="idle")`: any2mcp hooks the main thread's `poll`/`epoll_wait`/`select`/sleep, caps the wait at 50ms and runs queued calls there.
+
 lua games work the same way. `pump(kind="lua")` hooks the game's own `lua_pcall`, grabs its `lua_State`, and runs your lua there between the game's calls:
 
 ```lua
@@ -194,7 +223,7 @@ with a pump set, tools can also wait for game frames (`waitFrames(n)`, `onFrame(
 uv run pytest tests -v
 ```
 
-the suite drives `any2mcp explore` over stdio like a real agent: native with symbols, stripped binary with scan + pointer chain, hooks and events, python, lua, java, mono, an SDL/OpenGL game played through screenshots and keys, and restarting a target from a generated server. the mono test needs `examples/mono-toy` built and `mono` installed, otherwise it skips. CI runs all of it on ubuntu.
+the suite drives `any2mcp explore` over stdio like a real agent: native with symbols, stripped binary with scan + pointer chain, hooks and events, python, lua, java, mono, .NET, node, tcl, perl, guile, bash, zsh, vim, neovim, an SDL/OpenGL game played through screenshots and keys, and restarting a target from a generated server. the mono test needs `examples/mono-toy` built and `mono` installed, otherwise it skips. CI runs all of it on ubuntu.
 
 ## known issues
 

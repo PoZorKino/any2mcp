@@ -106,3 +106,15 @@ def java_toy(tmp_path_factory):
     out = tmp_path_factory.mktemp("java")
     subprocess.run([str(javac), "-d", str(out), str(EXAMPLES / "java-toy" / "Game.java")], check=True)
     return java, out
+
+
+@pytest.fixture(scope="session")
+def dotnet_toy(tmp_path_factory):
+    dotnet = shutil.which("dotnet")
+    if not dotnet:
+        pytest.skip("dotnet not installed")
+    out = tmp_path_factory.mktemp("dotnet")
+    res = subprocess.run([dotnet, "build", str(EXAMPLES / "dotnet-toy"), "-c", "Release", "-o", str(out)], capture_output=True, text=True)
+    if res.returncode != 0:
+        pytest.skip("dotnet build failed: " + res.stdout[-300:])
+    return dotnet, out / "NetToy.dll"

@@ -97,6 +97,20 @@ Agents can't watch the screen. If something matters between calls (deaths, damag
 
 With a pump set, a tool can return a Promise. `waitFrames(n)` resolves after n frames, `onFrame(fn)` runs fn each frame while it returns true. Use it for tools that hold an input for a while, or that freeze the game between agent moves (set the engine's time scale to 0, play n frames, freeze again).
 
+### .NET 5+ (CoreCLR)
+
+- `info()` shows `dotnet`. `Net.types("query")` searches the game's types, `Net.members("Ns.Type")` lists one.
+- Same shape as the others: `Net.get("Ns.Type", "StaticField")`, `Net.get(obj, "Field")`, `Net.set`, `Net.call`, `Net.new`, `Net.list`, `Net.dump(obj, 1)`. Private members and auto-property backing fields work. Structs set with plain objects.
+- MonoGame / FNA games: `pump(kind="auto")` for the render thread. Old .NET Framework / Unity mono games are the mono path (`M`), not this one.
+
+### interpreters (tcl, perl, guile, bash, zsh, vim, neovim, node)
+
+- `run_code(lang, code)`, `save_tool(..., lang=...)`. Input comes in as `args` (tcl: array `args(key)`, shells: `$arg_key`, vim: `g:args`, scheme: alist `args`, perl: `$args` hashref, node: `args`).
+- Pumps: tcl, perl, guile, zsh, vim, neovim want `pump(kind="idle")`. bash wants `pump(kind="bash")`. node needs no pump, it goes through node's inspector on the main thread.
+- node: spawn it with `--inspect-port=0` so the inspector doesn't fight over port 9229. Electron apps work the same way when their inspect fuse is on.
+- shells return `{output, status}` and keep variable changes. vim returns values for expressions and the command output for commands.
+- neovim is lua: `run_code("lua", ...)`, vimscript through `vim.api.nvim_exec2(code, {output = true})`.
+
 ### not built yet
 
 il2cpp, Source engine and Unreal are detected by `info()` but have no helpers yet. You can still go native with `N`, or write frida JS by hand in `run_js`. Tell the user which runtime it is and that helpers for it are planned.

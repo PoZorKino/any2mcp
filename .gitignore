@@ -12,3 +12,9 @@ examples/gl-toy/gltoy
 examples/lua-toy/host-luajit
 examples/lua-toy/host-lua
 examples/java-toy/out/
+dotnet-helper/bin/
+dotnet-helper/obj/
+dotnet-helper/out/
+examples/dotnet-toy/bin/
+examples/dotnet-toy/obj/
+examples/dotnet-toy/out/

@@ -10,7 +10,7 @@ from mcp.server.mcpserver.utilities.types import Image
 
 from .server_template import Session, split_image
 from .verify import verify_server
-from .workspace import Workspace
+from .workspace import LANG_RUNNERS, Workspace
 
 INSTRUCTIONS = """any2mcp turns a running program into an MCP server.
 Loop: target -> info -> catalog/run_js to explore live state -> pump (for games) -> save_tool for each tool -> build -> verify.
@@ -26,6 +26,8 @@ emit(type, data) records an event the agent can read later with get_events. M.ho
 With a pump set, a snippet or tool can return a Promise: waitFrames(n) resolves after n game frames, onFrame(fn) runs fn every frame while it returns true.
 P (python: Ren'Py, pygame, any app with CPython inside): P.run(pythonCode, args) runs python in the program's __main__ with the GIL held and returns the result as JSON.
   For python programs, save tools with lang="python": the body is python, `args` is a dict, use return or a bare expression.
+Net (.NET 5+ / CoreCLR apps and games, through the app's own hostfxr): Net.get("Ns.Type", "StaticField"), Net.get(obj, "Field"), Net.set, Net.call(target, "Method", ...args),
+  Net.new("Ns.Type", ...args), Net.list(collection), Net.find/first, Net.dump(obj, depth), Net.str, Net.types(query) to search types, Net.members("Ns.Type"). Reflection, private members work.
 J (java / jvm games): J.cls("pkg.Class"), J.get(target, "field"), J.set(target, "field", value), J.call(target, "method", ...args), J.new("pkg.Class", ...args),
   J.list(collectionOrArray), J.find/first(items, "ClassName"), J.is, J.dump(obj, depth), J.str(obj). Uses reflection, private fields work. Inner classes are "pkg.Outer$Inner".
 L (lua: LOVE, LuaJIT or Lua 5.x games): pump(kind="lua") hooks the game's lua_pcall, then L.run(luaCode, args) / run_lua run lua in the game's
@@ -46,7 +48,9 @@ def ws() -> Workspace:
 def session() -> Session:
     if STATE["session"] is None:
         w = ws()
-        STATE["session"] = Session(w.target(), w.agent(), w.path / "target.log")
+        from .workspace import NET_HELPER
+
+        STATE["session"] = Session(w.target(), w.agent(), w.path / "target.log", helper_dir=NET_HELPER.parent)
     return STATE["session"]
 
 
@@ -97,7 +101,8 @@ async def target(
     """Pick the program to turn into an MCP server and start it (or attach to it).
     name: short snake_case name for the generated server, like my_game.
     spawn: argv to launch it, like ["./MyGame.x86_64"]; cwd: its working dir.
-    attach: process name or pid to attach to when it is already running (tried before spawn).
+    attach: process name or pid to attach to when it is already running (tried before spawn). Only set it on purpose:
+    attaching by name picks the first process with that name.
     startup_wait: seconds to wait after spawning before talking to it.
     An existing workspace with this name is reopened and keeps its tools."""
     path = Path(workspace) if workspace else default_root() / name
@@ -111,8 +116,6 @@ async def target(
         t["startup_wait"] = startup_wait
     if not t.get("spawn") and not t.get("attach"):
         raise ValueError("give spawn or attach")
-    if t.get("spawn") and not t.get("attach"):
-        t["attach"] = Path(t["spawn"][0]).name
     w.create(t)
     if STATE["session"] is not None:
         await blocking(STATE["session"].stop)
@@ -305,10 +308,12 @@ def deep_diff(a, b, path="", out=None, limit=150):
 
 
 async def run_snippet(code: str, lang: str, args: dict | None):
-    if lang == "python":
-        return unwrap(await blocking(session().eval_js, "P.run(args.code, args.args)", {"code": code, "args": args or {}}))
-    if lang == "lua":
-        return unwrap(await blocking(session().eval_js, "L.run(args.code, args.args)", {"code": code, "args": args or {}}))
+    if lang == "node":
+        return unwrap(await blocking(session().node_eval, code, args or {}))
+    if lang in LANG_RUNNERS:
+        return unwrap(await blocking(session().eval_js, f"{LANG_RUNNERS[lang]}(args.code, args.args)", {"code": code, "args": args or {}}))
+    if lang != "js":
+        raise ToolError(f"unknown lang {lang}, use js or one of {', '.join(LANG_RUNNERS)}")
     return unwrap(await blocking(session().eval_js, code, args or {}))
 
 
@@ -337,6 +342,16 @@ async def diff(name: str = "default", keep: bool = False) -> dict:
 
 
 @mcp.tool()
+async def run_code(lang: str, code: str, args: dict | None = None) -> str:
+    """Run code in the program's own language: python, lua, tcl, perl, scheme (guile), bash, zsh, vim (vimscript), node, or js.
+    node runs in the program's main JS context through node's built-in inspector (SIGUSR1), require works there.
+    Interpreters that sit in an event loop need pump(kind="idle") first, lua games need pump(kind="lua").
+    Tools in these languages: save_tool(..., lang=same name). `args` is available in each language
+    (tcl: array args(key), shells: $arg_key, vim: g:args, scheme: alist args)."""
+    return json.dumps(await run_snippet(code, lang, args), ensure_ascii=False, indent=1)
+
+
+@mcp.tool()
 async def run_lua(code: str, args: dict | None = None) -> str:
     """Run lua inside a game that embeds Lua or LuaJIT (LOVE games and many others). Expression or body with return.
     Needs pump(kind="lua") first so any2mcp can grab the game's lua_State."""
@@ -349,6 +364,9 @@ async def pump(kind: str, class_name: str | None = None, method: str | None = No
     kind=mono: class_name + method, like Microsoft.Xna.Framework.Game + Tick. kind=native: symbol (+module). kind=address: address.
     kind=auto: the first present/swap call that exists (SDL_GL_SwapWindow, glXSwapBuffers, eglSwapBuffers, vkQueuePresentKHR...), works for most rendered games; symbols overrides the list.
     kind=lua: the game's lua_pcall, for lua games; it also captures the lua_State run_lua needs.
+    kind=idle: the main thread's event loop wait (poll, epoll, select, sleep), capped at 50ms, for interpreters and apps
+    that sit in an event loop (tcl, perl, guile, zsh, vim, neovim...).
+    kind=bash: bash's execute_command, the spot where bash runs the next command, safe for running bash code.
     kind=off removes it."""
     w = ws()
     t = w.target()
@@ -362,6 +380,10 @@ async def pump(kind: str, class_name: str | None = None, method: str | None = No
         t["pump"] = {"kind": "address", "address": address}
     elif kind == "lua":
         t["pump"] = {"kind": "lua"}
+    elif kind == "idle":
+        t["pump"] = {"kind": "idle"}
+    elif kind == "bash":
+        t["pump"] = {"kind": "native", "symbol": "execute_command"}
     elif kind == "auto":
         t["pump"] = {"kind": "auto", **({"symbols": symbols} if symbols else {})}
     else:
@@ -416,18 +438,20 @@ async def save_tool(
     params is a JSON schema properties object, like {"x": {"type": "number"}}.
     readonly marks tools that only read state; verify calls those with example.
     When test is true and example is given, the tool runs once right away and its result comes back.
-    lang="python" or lang="lua" makes js a python or lua body instead."""
+    lang = python, lua, tcl, perl, scheme, bash, zsh or vim makes js a body in that language instead."""
     w = ws()
     tool = {"name": name, "description": description, "params": params or {}, "required": required or [], "readonly": readonly, "js": js}
-    if lang in ("python", "lua"):
+    if lang in LANG_RUNNERS or lang == "node":
         tool["lang"] = lang
+    elif lang != "js":
+        raise ToolError(f"unknown lang {lang}")
     if example is not None:
         tool["example"] = example
     w.upsert_tool(tool)
     await blocking(reload)
     out: dict[str, Any] = {"saved": name, "tools": [t["name"] for t in w.tools()]}
     if test and example is not None:
-        out["test"] = await blocking(session().call_tool, name, example)
+        out["test"] = await blocking(session().call_tool, name, example, tool)
     return out
 
 

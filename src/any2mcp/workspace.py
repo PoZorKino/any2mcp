@@ -6,8 +6,19 @@ from pathlib import Path
 
 RUNTIME = Path(__file__).resolve().parent / "runtime"
 TEMPLATE = Path(__file__).resolve().parent / "server_template.py"
-RUNTIME_FILES = ["core.js", "native.js", "mono.js", "python.js", "lua.js", "jvm.js", "gfx.js"]
+NET_HELPER = RUNTIME / "dotnet" / "Any2Mcp.Helper.dll"
+RUNTIME_FILES = ["core.js", "native.js", "mono.js", "python.js", "lua.js", "jvm.js", "dotnet.js", "scripts.js", "gfx.js"]
 NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+LANG_RUNNERS = {
+    "python": "P.run",
+    "lua": "L.run",
+    "tcl": "Tcl.run",
+    "perl": "Perl.run",
+    "scheme": "Scm.run",
+    "bash": "Bash.run",
+    "zsh": "Zsh.run",
+    "vim": "Vim.run",
+}
 
 
 def runtime_source() -> str:
@@ -21,10 +32,11 @@ def agent_source(target: dict, tools: list[dict]) -> str:
     if target.get("setup"):
         parts.append(f"setupSpec({json.dumps(target['setup'])});")
     for t in tools:
-        if t.get("lang") == "python":
-            parts.append(f"tool({json.dumps(t['name'])}, (args) => P.run({json.dumps(t['js'])}, args));")
-        elif t.get("lang") == "lua":
-            parts.append(f"tool({json.dumps(t['name'])}, (args) => L.run({json.dumps(t['js'])}, args));")
+        runner = LANG_RUNNERS.get(t.get("lang", "js"))
+        if t.get("lang") == "node":
+            continue
+        if runner:
+            parts.append(f"tool({json.dumps(t['name'])}, (args) => {runner}({json.dumps(t['js'])}, args));")
         else:
             parts.append(f"tool({json.dumps(t['name'])}, compileSnippet({json.dumps(t['js'])}));")
     return "\n".join(parts) + "\n"
@@ -86,6 +98,7 @@ class Workspace:
         (self.path / "agent.js").write_text(self.agent())
         server = self.path / "server.py"
         shutil.copyfile(TEMPLATE, server)
+        shutil.copyfile(NET_HELPER, self.path / NET_HELPER.name)
         name = self.target().get("name", "target")
         readme = self.path / "README.md"
         tools = self.tools()

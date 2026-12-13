@@ -244,3 +244,67 @@ async def test_jvm(java_toy, explore_home):
         await ex.call("save_tool", name="get_player", description="player", readonly=True, example={}, js=f"return J.dump({who}, 1)")
         report = await ex.call("verify")
         assert report["ok"], report
+
+
+SCRIPT = EXAMPLES / "script-toys"
+SCRIPT_CASES = {
+    "tcl": (["tclsh", str(SCRIPT / "game.tcl")], "tcl", "idle", "set player(name)", "wizard"),
+    "perl": (["perl", str(SCRIPT / "game.pl")], "perl", "idle", "$main::player{name}", "rogue"),
+    "scheme": (["guile", "--no-auto-compile", str(SCRIPT / "game.scm")], "scheme", "idle", "(player-ref 'name)", "monk"),
+    "bash": (["bash", str(SCRIPT / "game.sh")], "bash", "bash", "echo -n $player_name", {"output": "bard", "status": 0}),
+    "zsh": (["zsh", str(SCRIPT / "game.zsh")], "zsh", "idle", "echo -n $player_name", {"output": "bard", "status": 0}),
+    "vim": (["vim", "-N", "-u", "NONE", "-i", "NONE", "--not-a-term", "-S", str(SCRIPT / "game.vim")], "vim", "idle", "g:game.player.name", "cleric"),
+    "neovim": (["nvim", "--headless", "-u", "NONE", "-i", "NONE", "-c", "luafile " + str(SCRIPT / "game.lua")], "lua", "idle", "game.player.name", "druid"),
+}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("name", list(SCRIPT_CASES))
+async def test_script_runtime(name, explore_home):
+    argv, lang, pump, probe, want = SCRIPT_CASES[name]
+    exe = shutil.which(argv[0])
+    if not exe:
+        pytest.skip(f"{argv[0]} not installed")
+    async with explore(explore_home) as ex:
+        info = await ex.call("target", name="s_" + name, spawn=[exe, *argv[1:]], cwd=str(SCRIPT), startup_wait=1)
+        detected = info["info"]["runtimes"]
+        if name == "neovim":
+            if "lua" not in detected:
+                pytest.skip("this nvim does not export the lua api")
+        elif name not in detected:
+            pytest.skip(f"this {argv[0]} does not export what any2mcp needs")
+        await ex.call("pump", kind=pump)
+        assert await ex.call("run_code", lang=lang, code=probe) == want
+        await ex.call("save_tool", name="probe", description="probe", readonly=True, example={}, lang=lang, js=probe)
+        report = await ex.call("verify")
+        assert report["ok"], report
+
+
+@pytest.mark.anyio
+async def test_node(explore_home):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+    toy = EXAMPLES / "node-toy"
+    async with explore(explore_home) as ex:
+        await ex.call("target", name="nodetoy", spawn=[node, "--inspect-port=0", str(toy / "game.js")], cwd=str(toy), startup_wait=0.5)
+        assert (await ex.call("run_code", lang="node", code="game.player.name")) == "ranger"
+        out = await ex.call("run_code", lang="node", code="game.player.arrows -= 3; return {arrows: game.player.arrows, who: args.who, os: require('os').platform()}", args={"who": "hé"})
+        assert out["arrows"] == 17 and out["who"] == "hé" and out["os"]
+        await ex.call("save_tool", name="get_player", description="player", readonly=True, example={}, lang="node", js="game.player")
+        report = await ex.call("verify")
+        assert report["ok"], report
+
+
+@pytest.mark.anyio
+async def test_dotnet(dotnet_toy, explore_home):
+    dotnet, dll = dotnet_toy
+    farmer = 'Net.first(Net.get(Net.get("NetToy.Game", "Instance"), "entities"), "Farmer")'
+    async with explore(explore_home) as ex:
+        info = await ex.call("target", name="nettoy", spawn=[dotnet, str(dll)], cwd=str(dll.parent), startup_wait=2)
+        assert "dotnet" in info["info"]["runtimes"]
+        d = await ex.call("run_js", code=f"const f = {farmer}; Net.call(f, 'Spend', 120); Net.set(f, 'Position', {{X: 42, Y: 7}}); return Net.dump(f, 1)")
+        assert d["Money"] == 380 and d["Position"] == {"X": 42, "Y": 7} and d["Items"] == ["hoe", "watering can"]
+        await ex.call("save_tool", name="get_farmer", description="farmer", readonly=True, example={}, js=f"return Net.dump({farmer}, 1)")
+        report = await ex.call("verify")
+        assert report["ok"], report

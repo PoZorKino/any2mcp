@@ -81,6 +81,17 @@ __any2mcp_json = function(v) return enc(v, 5, {}) end
     state = args[0];
   }
 
+  whenModule((m) => !!m.findExportByName("luaL_loadstring"), (m) => {
+    const p = m.findExportByName("lua_pcallk") || m.findExportByName("lua_pcall");
+    if (!p) return;
+    const h = Interceptor.attach(p, {
+      onEnter(args) {
+        if (!state) state = args[0];
+        if (state) setTimeout(() => h.detach(), 0);
+      },
+    });
+  });
+
   function toLua(v) {
     if (v === null || v === undefined) return "nil";
     if (typeof v === "boolean") return v ? "true" : "false";

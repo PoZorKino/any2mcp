@@ -21,9 +21,152 @@ class TargetError(RuntimeError):
     pass
 
 
+class MiniWebSocket:
+    def __init__(self, url: str, timeout: float = 30):
+        import socket
+        from urllib.parse import urlparse
+
+        u = urlparse(url)
+        self.sock = socket.create_connection((u.hostname, u.port or 80), timeout=timeout)
+        key = base64.b64encode(os.urandom(16)).decode()
+        path = u.path + (("?" + u.query) if u.query else "")
+        req = f"GET {path} HTTP/1.1\r\nHost: {u.hostname}:{u.port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        self.sock.sendall(req.encode())
+        head = b""
+        while b"\r\n\r\n" not in head:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise TargetError("websocket handshake failed")
+            head += chunk
+        if b" 101 " not in head.split(b"\r\n", 1)[0]:
+            raise TargetError("websocket handshake refused: " + head.split(b"\r\n", 1)[0].decode(errors="replace"))
+        self.buf = head.split(b"\r\n\r\n", 1)[1]
+
+    def send(self, text: str):
+        data = text.encode()
+        mask = os.urandom(4)
+        n = len(data)
+        if n < 126:
+            header = struct.pack("!BB", 0x81, 0x80 | n)
+        elif n < 65536:
+            header = struct.pack("!BBH", 0x81, 0x80 | 126, n)
+        else:
+            header = struct.pack("!BBQ", 0x81, 0x80 | 127, n)
+        self.sock.sendall(header + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
+
+    def _read(self, n: int) -> bytes:
+        while len(self.buf) < n:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise TargetError("websocket closed")
+            self.buf += chunk
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+    def recv(self) -> str:
+        parts = []
+        while True:
+            b1, b2 = self._read(2)
+            n = b2 & 0x7F
+            if n == 126:
+                n = struct.unpack("!H", self._read(2))[0]
+            elif n == 127:
+                n = struct.unpack("!Q", self._read(8))[0]
+            if b2 & 0x80:
+                mask = self._read(4)
+                payload = bytes(b ^ mask[i % 4] for i, b in enumerate(self._read(n)))
+            else:
+                payload = self._read(n)
+            op = b1 & 0x0F
+            if op == 0x8:
+                raise TargetError("websocket closed by the program")
+            if op == 0x9:
+                continue
+            parts.append(payload)
+            if b1 & 0x80:
+                return b"".join(parts).decode("utf-8", "replace")
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+class NodeInspector:
+    def __init__(self, pid: int, log_path: Path | None):
+        self.pid = pid
+        self.log_path = log_path
+        self.ws = None
+        self.seq = 0
+        self.log_offset = log_path.stat().st_size if log_path and log_path.exists() else 0
+
+    def _ws_url(self, wait: float = 6.0) -> str:
+        import re
+        import signal
+        import urllib.request
+
+        deadline = time.time() + wait
+        signalled = False
+        while time.time() < deadline:
+            if self.log_path and self.log_path.exists():
+                with open(self.log_path, "rb") as f:
+                    f.seek(self.log_offset)
+                    fresh = f.read().decode(errors="replace")
+                found = re.findall(r"Debugger listening on (ws://\S+)", fresh)
+                if found:
+                    return found[-1]
+            for port in (9229,):
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=0.5) as r:
+                        for item in json.loads(r.read()):
+                            if item.get("webSocketDebuggerUrl") and str(self.pid) in (item.get("title", "") + item.get("description", "")) or item.get("type") == "node":
+                                return item["webSocketDebuggerUrl"]
+                except OSError:
+                    pass
+            if not signalled:
+                os.kill(self.pid, signal.SIGUSR1)
+                signalled = True
+            time.sleep(0.2)
+        raise TargetError("node inspector did not open (is this node or electron with inspect disabled?)")
+
+    def call(self, method: str, params: dict) -> dict:
+        if self.ws is None:
+            self.ws = MiniWebSocket(self._ws_url())
+            self.call("Runtime.enable", {})
+        self.seq += 1
+        my = self.seq
+        self.ws.send(json.dumps({"id": my, "method": method, "params": params}))
+        while True:
+            msg = json.loads(self.ws.recv())
+            if msg.get("id") == my:
+                if "error" in msg:
+                    raise TargetError(f"{method}: {msg['error'].get('message')}")
+                return msg.get("result", {})
+
+    def evaluate(self, code: str, args: dict | None = None):
+        a = json.dumps(args or {})
+        for expr in (f"(async (args) => ({code}\n))({a})", f"(async (args) => {{ {code}\n }})({a})"):
+            res = self.call("Runtime.evaluate", {"expression": expr, "returnByValue": True, "awaitPromise": True, "includeCommandLineAPI": True, "replMode": False})
+            exc = res.get("exceptionDetails")
+            if exc:
+                text = (exc.get("exception") or {}).get("description") or exc.get("text", "error")
+                if "SyntaxError" in text and expr.startswith("(async (args) => ("):
+                    continue
+                raise TargetError("node: " + text)
+            return res.get("result", {}).get("value")
+        return None
+
+    def close(self):
+        if self.ws:
+            self.ws.close()
+            self.ws = None
+
+
 class Session:
-    def __init__(self, target: dict, agent_source: str, log_path: Path | None = None):
+    def __init__(self, target: dict, agent_source: str, log_path: Path | None = None, helper_dir: Path | None = None):
         self.target = target
+        self.helper_dir = helper_dir or HERE
         self.agent_source = agent_source
         self.log_path = log_path
         self.device = None
@@ -31,6 +174,7 @@ class Session:
         self.script = None
         self.pid = None
         self.spawned = False
+        self.node = None
         self.lock = threading.RLock()
 
     def _log(self, text: str):
@@ -100,7 +244,8 @@ class Session:
                 time.sleep(wait)
 
     def _load(self):
-        self.script = self.session.create_script(self.agent_source)
+        helper = str((self.helper_dir / "Any2Mcp.Helper.dll").resolve())
+        self.script = self.session.create_script(self.agent_source.replace("__ANY2MCP_NET_HELPER__", helper.replace("\\", "\\\\")))
         self.script.on("message", self._on_message)
         self.script.load()
 
@@ -138,7 +283,19 @@ class Session:
     def info(self):
         return self._rpc(lambda: self.script.exports_sync.info())
 
-    def call_tool(self, name: str, args: dict):
+    def node_eval(self, code: str, args: dict | None = None):
+        self.start()
+        with self.lock:
+            if self.node is None or self.node.pid != self.pid:
+                self.node = NodeInspector(self.pid, self.log_path)
+            try:
+                return {"ok": True, "value": self.node.evaluate(code, args)}
+            except TargetError as e:
+                return {"ok": False, "error": str(e)}
+
+    def call_tool(self, name: str, args: dict, tool: dict | None = None):
+        if tool and tool.get("lang") == "node":
+            return self.node_eval(tool["js"], args)
         return self._rpc(lambda: self.script.exports_sync.call_tool(name, args))
 
     def eval_js(self, src: str, args: dict | None = None):
@@ -155,6 +312,9 @@ class Session:
 
     def stop(self, kill: bool = False):
         with self.lock:
+            if self.node:
+                self.node.close()
+                self.node = None
             if self.session and not self.session.is_detached:
                 try:
                     self.session.detach()
@@ -262,7 +422,7 @@ def main():
                 await anyio.to_thread.run_sync(session.eval_js, "1", {})
                 res = {"ok": True, "value": await anyio.to_thread.run_sync(session.events, int(args.get("since", 0)), int(args.get("limit", 50)))}
             else:
-                res = await anyio.to_thread.run_sync(session.call_tool, params.name, args)
+                res = await anyio.to_thread.run_sync(session.call_tool, params.name, args, by_name[params.name])
         except Exception as e:
             res = {"ok": False, "error": f"{type(e).__name__}: {e}"}
         if res.get("ok"):

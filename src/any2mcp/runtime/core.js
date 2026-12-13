@@ -43,6 +43,81 @@ function ensureSetup() {
   }
 }
 
+function isMainThread() {
+  return Process.platform !== "linux" || Process.getCurrentThreadId() === Process.id;
+}
+
+function idlePump(maxWaitMs) {
+  const cap = maxWaitMs || 50;
+  const listeners = [];
+  const ts = Memory.alloc(16);
+  ts.writeU64(0);
+  ts.add(8).writeU64(cap * 1000000);
+  const tv = Memory.alloc(16);
+  const tick = () => {
+    runFrameHooks();
+    drainQueue();
+  };
+  const spec = {
+    poll: (a) => { const t = a[2].toInt32(); if (t < 0 || t > cap) a[2] = ptr(cap); },
+    epoll_wait: (a) => { const t = a[3].toInt32(); if (t < 0 || t > cap) a[3] = ptr(cap); },
+    epoll_pwait: (a) => { const t = a[3].toInt32(); if (t < 0 || t > cap) a[3] = ptr(cap); },
+    ppoll: (a) => { if (a[2].isNull() || a[2].readU64() * 1000 + a[2].add(8).readU64() / 1e6 > cap) a[2] = ts; },
+    select: (a) => {
+      if (a[4].isNull() || a[4].readU64() * 1000 + a[4].add(8).readU64() / 1000 > cap) {
+        tv.writeU64(0);
+        tv.add(8).writeU64(cap * 1000);
+        a[4] = tv;
+      }
+    },
+    nanosleep: null,
+    clock_nanosleep: null,
+    pthread_cond_timedwait: null,
+    Tcl_DoOneEvent: null,
+    wait4: null,
+    waitpid: null,
+  };
+  for (const name of Object.keys(spec)) {
+    const addr = Module.findGlobalExportByName(name);
+    if (!addr) continue;
+    const clamp = spec[name];
+    listeners.push(Interceptor.attach(addr, {
+      onEnter(args) {
+        if (!isMainThread()) return;
+        if (clamp) clamp(args);
+        tick();
+      },
+    }));
+  }
+  if (!listeners.length) throw new Error("no poll/select/epoll functions found for the idle pump");
+  return { detach() { for (const l of listeners) l.detach(); } };
+}
+
+const moduleWaiters = [];
+let moduleObserver = null;
+
+function whenModule(test, fn) {
+  for (const m of Process.enumerateModules()) {
+    if (test(m)) {
+      fn(m);
+      return;
+    }
+  }
+  moduleWaiters.push({ test, fn, done: false });
+  if (!moduleObserver && Process.attachModuleObserver) {
+    moduleObserver = Process.attachModuleObserver({
+      onAdded(m) {
+        for (const w of moduleWaiters) {
+          if (!w.done && w.test(m)) {
+            w.done = true;
+            try { w.fn(m); } catch (e) {}
+          }
+        }
+      },
+    });
+  }
+}
+
 const PRESENT_SYMBOLS = ["SDL_GL_SwapWindow", "glfwSwapBuffers", "glXSwapBuffers", "eglSwapBuffers", "vkQueuePresentKHR", "SwapBuffers", "wglSwapBuffers", "SDL_RenderPresent"];
 
 function autoPumpAddress(candidates) {
@@ -150,6 +225,10 @@ function ensurePump() {
   else if (spec.kind === "mono") pumpAt(M.methodAddress(spec.class, spec.method));
   else if (spec.kind === "address") pumpAt(spec.address);
   else if (spec.kind === "lua") pumpAt(L.pumpAddress(), L.capture);
+  else if (spec.kind === "idle") {
+    if (A2M.pump) A2M.pump.detach();
+    A2M.pump = idlePump(spec.max_wait_ms);
+  }
   else if (spec.kind === "auto") {
     const found = autoPumpAddress(spec.symbols);
     if (!found) throw new Error("no present/swap function found yet (" + (spec.symbols || PRESENT_SYMBOLS).join(", ") + ")");
@@ -220,7 +299,16 @@ function runtimes() {
   if (Module.findGlobalExportByName("CreateInterface")) found.push("source-engine");
   if (Module.findGlobalExportByName("PyRun_SimpleString")) found.push("python");
   if (Module.findGlobalExportByName("JNI_GetCreatedJavaVMs")) found.push("jvm");
+  if (Process.enumerateModules().some((m) => /hostfxr/i.test(m.name)) && Process.enumerateModules().some((m) => /coreclr/i.test(m.name))) found.push("dotnet");
   if (Module.findGlobalExportByName("luaL_loadstring")) found.push("lua");
+  if (Module.findGlobalExportByName("Tcl_EvalEx")) found.push("tcl");
+  if (Module.findGlobalExportByName("Perl_eval_pv")) found.push("perl");
+  if (Module.findGlobalExportByName("scm_c_eval_string")) found.push("scheme");
+  if (Module.findGlobalExportByName("parse_and_execute") && Module.findGlobalExportByName("get_string_value")) found.push("bash");
+  if (Module.findGlobalExportByName("execstring") && Module.findGlobalExportByName("getsparam")) found.push("zsh");
+  if (Module.findGlobalExportByName("eval_to_string") && Module.findGlobalExportByName("do_cmdline_cmd")) found.push("vim");
+  if (Module.findGlobalExportByName("nvim_exec2")) found.push("neovim");
+  if (Module.findGlobalExportByName("napi_create_function") && Module.findGlobalExportByName("uv_run")) found.push("node");
   found.push("native");
   return found;
 }
