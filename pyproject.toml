@@ -1,0 +1,18 @@
+[project]
+name = "any2mcp"
+version = "0.1.0"
+description = "point it at a running program or game, get an MCP server for it"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.13"
+dependencies = [
+    "frida>=17.31.1",
+    "mcp>=2.3.0",
+]
+
+[project.scripts]
+any2mcp = "any2mcp.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.13.5,<0.14.0"]
+build-backend = "uv_build"

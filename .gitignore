@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+dist/
+any2mcp-servers/
+examples/native-toy/toy
+examples/mono-toy/bin/
+examples/mono-toy/obj/
+examples/mono-toy/out/

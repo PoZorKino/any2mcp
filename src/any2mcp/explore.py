@@ -1,0 +1,284 @@
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+import anyio
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+
+from .server_template import Session
+from .verify import verify_server
+from .workspace import Workspace
+
+INSTRUCTIONS = """any2mcp turns a running program into an MCP server.
+Loop: target -> info -> catalog/run_js to explore live state -> pump (for games) -> save_tool for each tool -> build -> verify.
+run_js and tool bodies are JavaScript running inside the target through frida. Helpers:
+N (native): N.sym(name, module?), N.rel(module, offset), N.read(addr|symbol, type, offset?), N.write(addr|symbol, type, value, offset?),
+  N.struct(addr, {field: [type, offset]}), N.call(symbol, ret, [argTypes], [args], module?), N.chain(base, [offsets]); types: """ + "int uint s64 u64 float double bool u8 s8 u16 s16 pointer cstring cstringptr utf16" + """
+M (mono/unity): M.cls("Ns.Class"), M.get(target, "fieldOrProperty"), M.set(target, name, value), M.call(target, "Method", ...args), M.new("Ns.Class", ...ctorArgs),
+  M.list(arrayOrList), M.find(items, "ClassName"), M.first(items, "ClassName"), M.is(obj, "ClassName"), M.dump(obj, depth), M.str(obj).
+  target = class name string, M.cls(...) or an object. structs come back as objects; set a struct with a plain {X:1,Y:2}.
+A snippet can be an expression or a function body with return. Tool bodies get their input in `args`.
+Games are not thread safe: before calling game code, set a pump on a per-frame method so calls run on the game thread."""
+
+mcp = MCPServer("any2mcp", instructions=INSTRUCTIONS)
+STATE: dict[str, Any] = {"ws": None, "session": None}
+
+
+def ws() -> Workspace:
+    if STATE["ws"] is None:
+        raise ToolError("no target yet, call target first")
+    return STATE["ws"]
+
+
+def session() -> Session:
+    if STATE["session"] is None:
+        w = ws()
+        STATE["session"] = Session(w.target(), w.agent(), w.path / "target.log")
+    return STATE["session"]
+
+
+def reload():
+    if STATE["session"] is not None:
+        STATE["session"].reload(ws().agent())
+
+
+async def blocking(fn, *args):
+    try:
+        return await anyio.to_thread.run_sync(fn, *args)
+    except ToolError:
+        raise
+    except Exception as e:
+        raise ToolError(f"{type(e).__name__}: {e}") from e
+
+
+def unwrap(res):
+    if isinstance(res, dict) and "ok" in res:
+        if res["ok"]:
+            return res.get("value")
+        raise ToolError(res.get("error"))
+    return res
+
+
+def default_root() -> Path:
+    return Path(os.environ.get("ANY2MCP_HOME", Path.cwd() / "any2mcp-servers"))
+
+
+@mcp.tool()
+async def target(
+    name: str,
+    spawn: list[str] | None = None,
+    cwd: str | None = None,
+    attach: str | None = None,
+    env: dict[str, str] | None = None,
+    startup_wait: float = 0,
+    workspace: str | None = None,
+) -> dict:
+    """Pick the program to turn into an MCP server and start it (or attach to it).
+    name: short snake_case name for the generated server, like my_game.
+    spawn: argv to launch it, like ["./MyGame.x86_64"]; cwd: its working dir.
+    attach: process name or pid to attach to when it is already running (tried before spawn).
+    startup_wait: seconds to wait after spawning before talking to it.
+    An existing workspace with this name is reopened and keeps its tools."""
+    path = Path(workspace) if workspace else default_root() / name
+    w = Workspace(path)
+    t = w.target() if w.exists() else {}
+    t.update({"name": name})
+    for key, val in (("spawn", spawn), ("cwd", cwd), ("attach", attach), ("env", env)):
+        if val is not None:
+            t[key] = val
+    if startup_wait:
+        t["startup_wait"] = startup_wait
+    if not t.get("spawn") and not t.get("attach"):
+        raise ValueError("give spawn or attach")
+    if t.get("spawn") and not t.get("attach"):
+        t["attach"] = Path(t["spawn"][0]).name
+    w.create(t)
+    if STATE["session"] is not None:
+        await blocking(STATE["session"].stop)
+    STATE["ws"] = w
+    STATE["session"] = None
+    info = await blocking(lambda: session().info())
+    return {"workspace": str(w.path), "target": t, "info": info, "tools": [x["name"] for x in w.tools()]}
+
+
+@mcp.tool()
+async def info() -> dict:
+    """Process info: arch, main module, loaded modules, detected runtimes (mono, il2cpp, source-engine, lua, native), saved tools, pump state."""
+    return await blocking(lambda: session().info())
+
+
+@mcp.tool()
+async def catalog(query: str = "", kind: str = "auto", module: str | None = None, limit: int = 60, refresh: bool = False) -> dict:
+    """Search what the target contains. kind: mono (classes, fields, properties, methods of game assemblies),
+    native (exports and symbols of a module, main module by default), or auto.
+    query: space separated words that must all appear, like "player health" or "Player Die".
+    The full mono catalog is cached in the workspace as catalog-mono.json."""
+    s = session()
+    if kind == "auto":
+        rts = (await blocking(s.info))["runtimes"]
+        kind = "mono" if "mono" in rts else "native"
+    if kind == "native":
+        rows = unwrap(await blocking(s.catalog, "native", {"query": query, "module": module, "limit": limit}))
+        return {"kind": "native", "results": rows}
+    cache = ws().path / "catalog-mono.json"
+    if refresh or not cache.exists():
+        data = unwrap(await blocking(s.catalog, "mono", {}))
+        cache.write_text(json.dumps(data))
+    data = json.loads(cache.read_text())
+    words = [w.lower() for w in query.split()]
+    out = []
+    for img in data["catalog"]:
+        for c in img["classes"]:
+            head = c["name"] + (" : " + c["parent"] if c["parent"] else "")
+            members = [("field", m) for m in c["fields"]] + [("prop", m) for m in c["props"]] + [("method", m) for m in c["methods"]]
+            if all(w in head.lower() for w in words):
+                out.append({"class": head, "image": img["image"], "members": len(members)})
+            else:
+                for kind_, m in members:
+                    hay = (c["name"] + " " + m).lower()
+                    if words and all(w in hay for w in words):
+                        out.append({"class": c["name"], kind_: m})
+            if len(out) >= limit:
+                return {"kind": "mono", "results": out, "truncated": True}
+    return {"kind": "mono", "results": out, "images": data["images"]}
+
+
+@mcp.tool()
+async def members(class_name: str) -> dict:
+    """All fields, properties and methods of one mono class from the cached catalog."""
+    cache = ws().path / "catalog-mono.json"
+    if not cache.exists():
+        await catalog(kind="mono", limit=1)
+    data = json.loads(cache.read_text())
+    for img in data["catalog"]:
+        for c in img["classes"]:
+            if c["name"] == class_name or c["name"].split(".")[-1] == class_name:
+                return c
+    raise ToolError(f"class {class_name} not in the catalog")
+
+
+@mcp.tool()
+async def run_js(code: str, args: dict | None = None) -> str:
+    """Run a JavaScript snippet inside the target and return its value as JSON. Uses the pump when one is set."""
+    return json.dumps(unwrap(await blocking(session().eval_js, code, args or {})), ensure_ascii=False, indent=1)
+
+
+@mcp.tool()
+async def pump(kind: str, class_name: str | None = None, method: str | None = None, symbol: str | None = None, module: str | None = None, address: str | None = None) -> dict:
+    """Run every tool call on the target's own main thread, inside a function it calls every frame.
+    kind=mono: class_name + method, like Microsoft.Xna.Framework.Game + Tick. kind=native: symbol (+module). kind=address: address. kind=off removes it."""
+    w = ws()
+    t = w.target()
+    if kind == "off":
+        t.pop("pump", None)
+    elif kind == "mono":
+        t["pump"] = {"kind": "mono", "class": class_name, "method": method}
+    elif kind == "native":
+        t["pump"] = {"kind": "native", "symbol": symbol, "module": module}
+    elif kind == "address":
+        t["pump"] = {"kind": "address", "address": address}
+    else:
+        raise ValueError("kind is mono, native, address or off")
+    w.save_target(t)
+    s = session()
+    s.target = t
+    await blocking(reload)
+    probe = await blocking(s.eval_js, "1", {})
+    return {"pump": t.get("pump"), "probe": probe}
+
+
+@mcp.tool()
+async def save_tool(
+    name: str,
+    description: str,
+    js: str,
+    params: dict | None = None,
+    required: list[str] | None = None,
+    readonly: bool = False,
+    example: dict | None = None,
+    test: bool = True,
+) -> dict:
+    """Save a tool into the generated server. js is the body, with the call input in `args`.
+    params is a JSON schema properties object, like {"x": {"type": "number"}}.
+    readonly marks tools that only read state; verify calls those with example.
+    When test is true and example is given, the tool runs once right away and its result comes back."""
+    w = ws()
+    tool = {"name": name, "description": description, "params": params or {}, "required": required or [], "readonly": readonly, "js": js}
+    if example is not None:
+        tool["example"] = example
+    w.upsert_tool(tool)
+    await blocking(reload)
+    out: dict[str, Any] = {"saved": name, "tools": [t["name"] for t in w.tools()]}
+    if test and example is not None:
+        out["test"] = await blocking(session().call_tool, name, example)
+    return out
+
+
+@mcp.tool()
+async def list_tools() -> list[dict]:
+    """Tools saved so far."""
+    return ws().tools()
+
+
+@mcp.tool()
+async def delete_tool(name: str) -> dict:
+    """Remove a saved tool."""
+    removed = ws().delete_tool(name)
+    await blocking(reload)
+    return {"removed": removed}
+
+
+@mcp.tool()
+async def build() -> dict:
+    """Write the standalone server (server.py, agent.js, target.json, tools.json, README.md) into the workspace."""
+    w = ws()
+    server = w.build()
+    return {"server": str(server), "add": w.add_command(), "tools": len(w.tools())}
+
+
+@mcp.tool()
+async def verify_setup(steps: list[dict]) -> dict:
+    """Tool calls verify makes before checking, for programs that start in a menu.
+    Each step is {"tool": name, "args": {...}, "wait": seconds}, like [{"tool": "start_chapter", "args": {"chapter": 1}, "wait": 6}]."""
+    w = ws()
+    t = w.target()
+    t["verify_setup"] = steps
+    w.save_target(t)
+    return {"verify_setup": steps}
+
+
+@mcp.tool()
+async def verify(call_all: bool = False) -> dict:
+    """Build, then start the generated server over stdio like a real client would: list tools, check schemas,
+    call every readonly tool with its example (call_all also runs the others).
+    Detaches first so the server can attach; a target any2mcp spawned is closed, the server spawns its own."""
+    w = ws()
+    w.build()
+    if STATE["session"] is not None:
+        await blocking(STATE["session"].stop, True)
+        STATE["session"] = None
+    return await verify_server(w.path, call_all=call_all)
+
+
+@mcp.tool()
+async def log(lines: int = 40) -> str:
+    """Last lines of the target's stdout/stderr and agent errors."""
+    p = ws().path / "target.log"
+    if not p.exists():
+        return ""
+    return "\n".join(p.read_text(errors="replace").splitlines()[-lines:])
+
+
+@mcp.tool()
+async def stop(kill: bool = False) -> dict:
+    """Detach from the target. kill also ends it if any2mcp spawned it."""
+    if STATE["session"] is not None:
+        await blocking(STATE["session"].stop, kill)
+        STATE["session"] = None
+    return {"stopped": True}
+
+
+def main():
+    mcp.run()

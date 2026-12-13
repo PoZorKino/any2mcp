@@ -1,0 +1,64 @@
+---
+name: any2mcp
+description: Use when the user wants an MCP server, tools or an agent API for a program that has no API - a game, a closed desktop app, a native binary, a Unity/XNA/FNA/mono game, an emulator - by attaching to the running process. Builds a standalone, tested MCP server from live exploration with frida.
+---
+
+# any2mcp
+
+Turn a running program into an MCP server. You explore the live process with the `any2mcp` MCP tools, save small JavaScript tools that run inside it, and build a standalone server that any agent can use.
+
+## Before you start
+
+- Only attach to programs the user owns and runs locally. Single-player only. Never online games, never anything with anti-cheat, never to cheat against other people.
+- Ask the user before launching a game or app, it opens a window on their screen.
+- On Linux, attaching to a process you didn't start needs `ptrace_scope` 0. Spawning the program through `target(spawn=...)` always works.
+
+## The loop
+
+1. `target(name, spawn=[...], cwd=...)` or `target(name, attach="process name")`. Use a short snake_case name.
+2. `info()`: read `runtimes`. That picks the path below.
+3. Explore: `catalog(query)` to find classes, fields, methods or symbols, `members(class)` for one class, `run_js(code)` to read live values. Read before you write.
+4. Games: set a `pump` before calling game code (see below). Reads of plain fields work without one, calls and writes from the wrong thread can crash the game.
+5. For each tool: get it working in `run_js` first, then `save_tool(...)` with an `example`. Mark tools that only read state `readonly=True`.
+6. `verify()`: starts the generated server like a real client, lists tools and calls every readonly tool. Fix what fails and verify again. Programs that start in a menu need `verify_setup` first, like `[{"tool": "start_chapter", "args": {"chapter": 1}, "wait": 6}]`, so the readonly tools have something to read.
+7. `build()` returns the `claude mcp add ...` line. Give it to the user.
+
+## Picking tools
+
+Aim for 5 to 15 tools a player or user would actually want: state (`get_player`, `list_entities`, `get_level`), actions (`teleport`, `spawn_enemy`, `set_health`, `give_item`), and one `get_*` that lets the agent see what changed. Name them in snake_case after what they do in the program, not after internal class names. Put units and ranges in descriptions.
+
+Return small plain objects. `M.dump(obj, 0)` is a good start for state tools, then trim to the useful fields.
+
+## Runtime recipes
+
+### mono (Unity mono builds, XNA/FNA/MonoGame, MonoKickstart games, any embedded mono)
+
+- Statics are the way in: find a static instance or a static list in `catalog`, like `World.Current`, `Engine.Scene`, `GameManager.Instance`.
+- `M.get(target, name)` reads fields and properties, `M.set` writes them, `M.call(target, "Method", ...args)` calls methods. Target is a class name string for statics, or an object.
+- Lists: `M.list(x)` handles arrays and `List<T>`. `M.find(items, "Player")` / `M.first(...)` filter by class, parents included.
+- Structs (Vector2, Vector3) come back as objects. Write them with plain objects: `M.set(p, "Position", {X: 10, Y: 5})`.
+- Enums are plain numbers.
+- Pump: a method the game calls once per frame. XNA/FNA/MonoGame: `Microsoft.Xna.Framework.Game` + `Tick`, or the game's own `Update`. Engines often wrap it in their own engine class, look for one with `Update`. Unity: a game MonoBehaviour's `Update`, pick one that always exists, like a manager or camera script.
+- Structs read as plain objects (`M.get(p, "Position").X`), you can still call their methods with `M.call(vec, "Length")`.
+- `M.new("Ns.Class", ...args)` runs a constructor. Pass `null` for `Nullable<T>` params.
+- Game won't leave a menu or an intro screen? Look for the scene/loader class and set it directly instead of pressing buttons (for example set the engine's current scene to a new level loader).
+- Use debug or test save slots when a tool has to load a save. Never write over the user's real saves.
+- Objects only live for one call. Resolve them again from statics inside every tool, don't keep pointers between calls.
+
+### native (C/C++ binaries, anything with exports or symbols)
+
+- `catalog(kind="native", query=...)` lists exports and symbols of the main module, `module=` for others.
+- `N.read("symbol", "int", offset)`, `N.struct(addr, {hp: ["int", 0], x: ["float", 8]})`, `N.call("fn", "int", ["int"], [5])`.
+- No symbols: find values with `run_js` and frida's `Memory.scanSync`, then use `N.rel("module", offset)` so the address survives restarts.
+- Pump: the game's per-frame function if it has a symbol. Otherwise the present call works for most games: `glXSwapBuffers`, `SDL_GL_SwapWindow`, `vkQueuePresentKHR` (kind=native, symbol=...).
+
+### not built yet
+
+il2cpp, Source engine, Unreal and JVM are detected by `info()` but have no helpers yet. You can still go native with `N`, or write frida JS by hand in `run_js`. Tell the user which runtime it is and that helpers for it are planned.
+
+## When things break
+
+- `log()` shows the program's stdout and agent errors.
+- "did not tick" means the pump function isn't being called: the game is paused, minimized or loading. Pick a function that runs in menus too.
+- A tool that worked and now fails after a level change usually kept a stale object. Look it up again from statics.
+- After a crash, `target(...)` again restarts it and keeps every saved tool.

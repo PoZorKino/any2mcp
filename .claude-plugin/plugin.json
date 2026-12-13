@@ -1,0 +1,12 @@
+{
+  "name": "any2mcp",
+  "description": "point it at a running program or game, get a tested MCP server for it",
+  "version": "0.1.0",
+  "skills": "./skills/",
+  "mcpServers": {
+    "any2mcp": {
+      "command": "uvx",
+      "args": ["any2mcp", "explore"]
+    }
+  }
+}
